@@ -220,6 +220,10 @@ button:focus-visible, input:focus-visible, a:focus-visible, [tabindex]:focus-vis
 .network-card .status-facts > div + div { margin-top: var(--space-2); }
 .network-option-detail { display: flex; flex-direction: column; gap: var(--space-4); padding-inline-start: calc(1.125rem + var(--space-3)); margin-block: var(--space-2) var(--space-3); }
 .network-option-detail > .notice-box { margin-bottom: 0; }
+/* PC status tab: the parked-prompt setting follows the service card as its own section. */
+.parked-prompt-settings { margin-top: var(--space-8); }
+.parked-prompt-settings .network-card > .supporting-text { margin-bottom: var(--space-4); }
+.parked-prompt-settings .network-card > .supporting-text + .supporting-text { margin-top: calc(-1 * var(--space-2)); }
 .network-field { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); min-width: 0; }
 .network-field > label { font-weight: 500; }
 .network-field > .field-error { margin-top: 0; }

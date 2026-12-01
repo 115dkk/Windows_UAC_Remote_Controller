@@ -16,3 +16,12 @@ it.each([
   await controllerBridge.setExternalAccess(input);
   expect(native.invoke).toHaveBeenCalledExactlyOnceWith('set_external_access', { accessJson: JSON.stringify(input) });
 });
+
+it('reads and sets the parked-prompt handling through the two registered commands', async () => {
+  const { controllerBridge } = await import('./bridge');
+  native.invoke.mockResolvedValueOnce('keep-waiting');
+  await expect(controllerBridge.queryParkedPromptHandling?.()).resolves.toBe('keep-waiting');
+  expect(native.invoke).toHaveBeenLastCalledWith('query_parked_prompt_handling', undefined);
+  await controllerBridge.setParkedPromptHandling?.('deny-after-deadline');
+  expect(native.invoke).toHaveBeenLastCalledWith('set_parked_prompt_handling', { handling: 'deny-after-deadline' });
+});

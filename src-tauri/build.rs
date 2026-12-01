@@ -22,6 +22,8 @@ fn main() {
         "request_details",
         "set_relay",
         "set_external_access",
+        "query_parked_prompt_handling",
+        "set_parked_prompt_handling",
         "taskbar_offer",
         "request_taskbar_pin",
     ]);
