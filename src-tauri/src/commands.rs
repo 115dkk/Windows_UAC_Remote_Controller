@@ -269,6 +269,40 @@ pub(crate) async fn set_external_access(
 }
 
 #[tauri::command]
+pub(crate) async fn query_parked_prompt_handling(
+    state: tauri::State<'_, ControllerState>,
+) -> Result<controller_runtime::ParkedPromptHandling, AppIssue> {
+    #[cfg(not(target_os = "android"))]
+    {
+        with_runtime(&state, |runtime| runtime.query_parked_prompt_handling()).await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = state;
+        Err(controller_runtime::PlatformError::Unsupported.into())
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn set_parked_prompt_handling(
+    handling: controller_runtime::ParkedPromptHandling,
+    state: tauri::State<'_, ControllerState>,
+) -> Result<AppSnapshot, AppIssue> {
+    #[cfg(not(target_os = "android"))]
+    {
+        with_runtime(&state, move |runtime| {
+            runtime.set_parked_prompt_handling(handling)
+        })
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (handling, state);
+        Err(controller_runtime::PlatformError::Unsupported.into())
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn decide_request(
     app: tauri::AppHandle,
     origin: crate::mobile::CommandOrigin,

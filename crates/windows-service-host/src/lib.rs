@@ -141,9 +141,9 @@ mod runtime;
 mod startup_phase;
 
 pub use contract::{
-    Command, ControlOutcome, InstallationState, PendingElevationId, RendererInvocation,
-    RuntimeCapabilities, ServiceControlIntent, ServiceError, ServiceOperation, ServiceSnapshot,
-    ServiceState, SetupFailure,
+    Command, ControlOutcome, InstallationState, ParkedPromptHandling, PendingElevationId,
+    RendererInvocation, RuntimeCapabilities, ServiceControlIntent, ServiceError, ServiceOperation,
+    ServiceSnapshot, ServiceState, SetupFailure,
 };
 
 // Opaque native integration resources, not UI/CLI/network commands. Server
@@ -385,7 +385,25 @@ pub fn management_watcher_query() -> Result<management_protocol::ManagementRespo
     }
 }
 
-/// Elevated CLI verbs only (`remove`, `relay`, `external`); the service refuses other clients.
+/// Optional read-only parked-prompt handling setting. Like `QueryExternal`, an
+/// older or stopped service refuses it without inventing a current value.
+pub fn management_parked_prompts_query()
+-> Result<management_protocol::ManagementResponse, ServiceError> {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        management_exchange_with_timeout(
+            management_protocol::ManagementRequest::QueryParkedPrompts,
+            std::time::Duration::from_secs(1),
+        )
+    }
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
+    {
+        Err(ServiceError::UnsupportedPlatform)
+    }
+}
+
+/// Elevated CLI verbs only (`remove`, `relay`, `external`, `parked`); the service refuses other clients.
 #[cfg(windows)]
 pub(crate) fn management_mutation(
     request: management_protocol::ManagementRequest,
@@ -397,7 +415,8 @@ pub(crate) fn management_mutation(
         | management_protocol::ManagementResponse::DirectStatus { .. }
         | management_protocol::ManagementResponse::ExternalStatus { .. }
         | management_protocol::ManagementResponse::ListenerStatus { .. }
-        | management_protocol::ManagementResponse::WatcherStatus { .. } => {
+        | management_protocol::ManagementResponse::WatcherStatus { .. }
+        | management_protocol::ManagementResponse::ParkedPromptStatus { .. } => {
             Err(ServiceError::UnexpectedState)
         }
     }
@@ -625,6 +644,22 @@ pub fn configure_external_access(
     #[cfg(not(windows))]
     {
         let _ = access;
+        Err(ServiceError::UnsupportedPlatform)
+    }
+}
+
+/// Explicit administrator choice for prompts parked on the taskbar
+/// (`parked deny|keep`). Elevated installed helper only.
+pub fn configure_parked_prompt_handling(
+    handling: ParkedPromptHandling,
+) -> Result<(), ServiceError> {
+    #[cfg(windows)]
+    {
+        native::configure_parked_prompt_handling(handling)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = handling;
         Err(ServiceError::UnsupportedPlatform)
     }
 }

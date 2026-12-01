@@ -1108,7 +1108,9 @@ impl<'key> ServiceSession<'key> {
                 self.resolve_live_prompt(result, now)?;
                 Ok(prompt::PromptProgress::resolved(result))
             }
-            crate::WatchEvent::ParkedChanged { .. } => Ok(prompt::PromptProgress::default()),
+            crate::WatchEvent::ParkedChanged { .. }
+            | crate::WatchEvent::ParkedExpired { .. }
+            | crate::WatchEvent::ParkedCloseFailed { .. } => Ok(prompt::PromptProgress::default()),
             crate::WatchEvent::HelperRestarted { .. } | crate::WatchEvent::HelperUnavailable => {
                 let result = self.cancel_live_prompt(prompt::PromptResult::Cancelled, now)?;
                 Ok(
@@ -1879,6 +1881,7 @@ impl<'key> ServiceSession<'key> {
                 | ManagementRequest::QueryExternal
                 | ManagementRequest::QueryListener
                 | ManagementRequest::QueryWatcher
+                | ManagementRequest::QueryParkedPrompts
         ) && class != crate::ffi::ManagementClientClass::CliElevated
         {
             return Ok(Some(ManagementResponse::Refused(
@@ -1892,12 +1895,32 @@ impl<'key> ServiceSession<'key> {
             ManagementRequest::QueryWatcher => Ok(Some(ManagementResponse::WatcherStatus {
                 health: self.watcher_health,
             })),
+            ManagementRequest::QueryParkedPrompts => {
+                Ok(Some(match crate::ffi::read_parked_prompt_handling() {
+                    Ok(handling) => ManagementResponse::ParkedPromptStatus { handling },
+                    Err(_) => ManagementResponse::Refused(
+                        "작업 표시줄에 남은 UAC 창의 처리 설정을 읽지 못했습니다. 잠시 뒤 다시 시도하십시오."
+                            .into(),
+                    ),
+                }))
+            }
             ManagementRequest::SetExternalAccess { access } => {
                 if self.network.set_external(access, Instant::now())
                     == network::ConfigurationResult::Unavailable
                 {
                     return Ok(Some(ManagementResponse::Refused(
                         "외부 연결 설정을 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.".into(),
+                    )));
+                }
+                Ok(Some(ManagementResponse::Done))
+            }
+            ManagementRequest::SetParkedPrompts { handling } => {
+                if crate::native::configure_parked_prompt_handling_for_running_service(handling)
+                    .is_err()
+                {
+                    return Ok(Some(ManagementResponse::Refused(
+                        "작업 표시줄에 남은 UAC 창의 처리 설정을 저장하지 못했습니다. 잠시 뒤 다시 시도하십시오."
+                            .into(),
                     )));
                 }
                 Ok(Some(ManagementResponse::Done))

@@ -119,6 +119,15 @@ pub trait PlatformAdapter: Send {
     ) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported)
     }
+    fn query_parked_prompt_handling(&self) -> Result<crate::ParkedPromptHandling, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
+    fn set_parked_prompt_handling(
+        &self,
+        _handling: crate::ParkedPromptHandling,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
 }
 
 /// Published state and cancellation seam for one asynchronous pairing attempt.
@@ -765,6 +774,61 @@ impl AppRuntime {
         }
         self.adapter
             .set_external_access(access)
+            .map_err(|_| management_mutation_issue())?;
+        if service.state == Some(ServiceState::Running) {
+            self.refresh_after_running_management_mutation()
+        } else {
+            Ok(before)
+        }
+    }
+
+    /// Optional management read. A stopped or older service refuses it exactly
+    /// like the separate external-access query; no default is invented here.
+    pub fn query_parked_prompt_handling(
+        &mut self,
+    ) -> Result<crate::ParkedPromptHandling, AppIssue> {
+        if self.platform != Platform::Windows {
+            return Err(PlatformError::Unsupported.into());
+        }
+        self.adapter
+            .query_parked_prompt_handling()
+            .map_err(|_| management_query_issue())
+    }
+
+    /// Explicit user command only, with the same service-state and elevation
+    /// boundary as external-access changes.
+    pub fn set_parked_prompt_handling(
+        &mut self,
+        handling: crate::ParkedPromptHandling,
+    ) -> Result<AppSnapshot, AppIssue> {
+        if self.platform != Platform::Windows {
+            return Err(PlatformError::Unsupported.into());
+        }
+        if self.pairing_worker_active() {
+            return Err(pairing_in_progress());
+        }
+        let before = self.snapshot();
+        if let Some(issue) = before.issue {
+            return Err(issue);
+        }
+        let service = before
+            .service
+            .as_ref()
+            .ok_or_else(|| AppIssue::from(PlatformError::StatusUnavailable))?;
+        if service.control_hint != ControlHint::Available
+            || !matches!(
+                (service.installed, service.state),
+                (false, None) | (true, Some(ServiceState::Stopped | ServiceState::Running))
+            )
+        {
+            return Err(AppIssue {
+                code: "parked_prompt_change_unavailable",
+                message: "휴대폰 승인의 현재 상태에서는 작업 표시줄에 남은 UAC 창의 처리 설정을 저장할 수 없습니다.",
+                next_action: Some("[다시 확인]을 누른 뒤 다시 시도하십시오."),
+            });
+        }
+        self.adapter
+            .set_parked_prompt_handling(handling)
             .map_err(|_| management_mutation_issue())?;
         if service.state == Some(ServiceState::Running) {
             self.refresh_after_running_management_mutation()

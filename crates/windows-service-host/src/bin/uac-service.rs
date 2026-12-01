@@ -16,6 +16,7 @@ fn run() -> Result<(), ServiceError> {
              uac-service remove <32자리 소문자 휴대폰 식별자>\n\
              uac-service relay <숫자 IP:포트>\n\
              uac-service external auto|forward <공유기 외부 포트>|fixed <공인 IP:포트>\n\
+             uac-service parked deny|keep\n\
              uac-service pair <64자리 소문자 공개 식별자>\n\
              uac-service pair-renderer <64자리 공개 식별자> <64자리 표시 식별자>\n\
              기본 동작은 상태 확인입니다. 설치·복구·시작·중지·재시작·제거는 관리자 권한이 필요합니다.\n\
@@ -118,6 +119,10 @@ fn run() -> Result<(), ServiceError> {
         }
         Command::ExternalAccess(access) => {
             windows_service_host::configure_external_access(access)?;
+            windows_service_host::query_status()
+        }
+        Command::ParkedPrompts(handling) => {
+            windows_service_host::configure_parked_prompt_handling(handling)?;
             windows_service_host::query_status()
         }
         Command::RemoveDevice(device) => {

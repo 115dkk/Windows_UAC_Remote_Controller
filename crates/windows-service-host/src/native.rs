@@ -399,6 +399,43 @@ pub(crate) fn configure_external_access_for_running_service(
     directory.write_external_access(setting)
 }
 
+/// Same elevation, installation and service-state rules as `external`. This
+/// setting lives in the fixed 64-bit HKLM view rather than the trust directory.
+pub(crate) fn configure_parked_prompt_handling(
+    handling: crate::ParkedPromptHandling,
+) -> Result<(), ServiceError> {
+    ffi::require_elevated()?;
+    let _installation = ffi::validate_installation(true)?;
+    let status = query_status()?;
+    if status.state == Some(ServiceState::Running) {
+        return crate::management_mutation(
+            crate::management_protocol::ManagementRequest::SetParkedPrompts { handling },
+        );
+    }
+    if status.state != Some(ServiceState::Stopped)
+        && status.installation != crate::InstallationState::NotInstalled
+    {
+        return Err(ServiceError::UnexpectedState);
+    }
+    ffi::write_parked_prompt_handling(handling)?;
+    if ffi::read_parked_prompt_handling()? != handling {
+        return Err(ServiceError::UnexpectedState);
+    }
+    Ok(())
+}
+
+pub(crate) fn configure_parked_prompt_handling_for_running_service(
+    handling: crate::ParkedPromptHandling,
+) -> Result<(), ServiceError> {
+    windows_identity::verify_service_context().map_err(ServiceError::from_identity)?;
+    ffi::write_parked_prompt_handling(handling)?;
+    if ffi::read_parked_prompt_handling()? != handling {
+        return Err(ServiceError::UnexpectedState);
+    }
+    crate::runtime::notify_parked_prompt_handling_changed(handling);
+    Ok(())
+}
+
 pub(crate) fn remove_device(device: approval_protocol::DeviceId) -> Result<(), ServiceError> {
     ffi::require_elevated()?;
     let _installation = ffi::validate_installation(true)?;
