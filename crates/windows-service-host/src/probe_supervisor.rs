@@ -347,6 +347,11 @@ pub struct WatchSession {
     inner: Box<dyn WatchAdapter>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     parked_policy: windows_prompt_probe::supervision::ParkedPolicy,
+    /// The current helper run has not been sent the policy yet. Its pipe is
+    /// connected only once its first message arrives; a write before that is
+    /// refused as busy and would end the run.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    policy_pending: bool,
     #[cfg(not(any(all(windows, target_pointer_width = "64"), test)))]
     _unconstructible: !,
 }
@@ -398,6 +403,7 @@ impl WatchSession {
             state: crate::watch_session::WatchMachine::new(now),
             inner: Box::new(adapter),
             parked_policy: handling.into(),
+            policy_pending: false,
         }
     }
 
@@ -432,18 +438,9 @@ impl WatchSession {
                         self.state
                             .launched(now, finished_at)
                             .map_err(|_| ProbeSupervisorError::InvalidReport)?;
-                        // The channel is now authenticated and open. Every helper
-                        // run receives policy before polling can expose a target to
-                        // an Apply caller.
-                        if self
-                            .inner
-                            .write(ServiceMessage::ParkedPolicy {
-                                policy: self.parked_policy,
-                            })
-                            .is_err()
-                        {
-                            self.finish_failed_cycle(now);
-                        }
+                        // The pipe connects later, so the policy goes out with the
+                        // run's first message, before any target can reach Apply.
+                        self.policy_pending = true;
                     }
                     Err(AdapterLaunchError::Refused(error)) => {
                         self.state
@@ -466,6 +463,21 @@ impl WatchSession {
                 match self.inner.poll() {
                     Ok(AdapterPoll::Pending) => break,
                     Ok(AdapterPoll::Message(message)) => {
+                        // A message proves the pipe is connected. Write the policy
+                        // before this message can expose a target to an Apply caller.
+                        if self.policy_pending {
+                            if self
+                                .inner
+                                .write(ServiceMessage::ParkedPolicy {
+                                    policy: self.parked_policy,
+                                })
+                                .is_err()
+                            {
+                                self.finish_failed_cycle(now);
+                                break;
+                            }
+                            self.policy_pending = false;
+                        }
                         if self
                             .state
                             .ingest(message, self.inner.session(), now)
@@ -524,7 +536,8 @@ impl WatchSession {
                 return Ok(());
             }
             self.parked_policy = policy;
-            if !self.state.is_running() || self.state.is_shutting_down() {
+            // A run not yet sent its first policy receives the new value then.
+            if self.policy_pending || !self.state.is_running() || self.state.is_shutting_down() {
                 return Ok(());
             }
             let message = ServiceMessage::ParkedPolicy { policy };
@@ -980,6 +993,8 @@ mod tests {
         shutdown_polls: std::collections::VecDeque<bool>,
         operations: Vec<&'static str>,
         written: Vec<ServiceMessage>,
+        /// Like the native pipe: connected only after the run's first message.
+        connected: bool,
         launch_calls: usize,
         poll_calls: usize,
         write_calls: usize,
@@ -1002,6 +1017,7 @@ mod tests {
             match result {
                 Ok(()) => {
                     state.has_watch_owner = true;
+                    state.connected = false;
                     Ok(state
                         .launch_finished
                         .pop_front()
@@ -1017,12 +1033,19 @@ mod tests {
         fn poll(&mut self) -> Result<AdapterPoll, ProbeSupervisorError> {
             let mut state = self.0.borrow_mut();
             state.poll_calls += 1;
-            state.polls.pop_front().unwrap_or(Ok(AdapterPoll::Pending))
+            let polled = state.polls.pop_front().unwrap_or(Ok(AdapterPoll::Pending));
+            if matches!(polled, Ok(AdapterPoll::Message(_))) {
+                state.connected = true;
+            }
+            polled
         }
 
         fn write(&mut self, message: ServiceMessage) -> Result<(), ProbeSupervisorError> {
             let mut state = self.0.borrow_mut();
             state.write_calls += 1;
+            if !state.connected {
+                return Err(ProbeSupervisorError::ApplyRefused);
+            }
             state.written.push(message);
             state.writes.pop_front().unwrap_or(Ok(()))
         }
@@ -1315,7 +1338,11 @@ mod tests {
         };
         let (mut watch, state) = test_watch(began, state);
 
+        // The pipe is not connected at launch, so nothing may be written yet.
         watch.poll(began).unwrap();
+        assert_eq!(state.borrow().write_calls, 0);
+        assert!(watch.state.is_running());
+
         state.borrow_mut().polls.push_back(Ok(appeared(1)));
         watch.poll(began + Duration::from_millis(1)).unwrap();
         watch.apply(target(1), PromptAction::Deny, [7; 32]).unwrap();
@@ -1329,25 +1356,36 @@ mod tests {
             ]
         ));
 
+        // A restarted run gets the policy with its own first message, and a
+        // change made before that message is the value it receives.
         state.borrow_mut().polls.push_back(Ok(AdapterPoll::Exited));
         watch.poll(began + Duration::from_millis(2)).unwrap();
         watch.poll(began + Duration::from_millis(5_002)).unwrap();
-        assert!(matches!(
-            state.borrow().written.get(2),
-            Some(ServiceMessage::ParkedPolicy {
-                policy: ParkedPolicy::DenyAfterDeadline
-            })
-        ));
-
+        assert_eq!(state.borrow().written.len(), 2);
         watch
             .set_parked_prompt_handling(crate::ParkedPromptHandling::KeepWaiting)
             .unwrap();
+        assert_eq!(state.borrow().written.len(), 2);
+        state.borrow_mut().polls.push_back(Ok(heartbeat()));
+        watch.poll(began + Duration::from_millis(5_003)).unwrap();
         assert!(matches!(
-            state.borrow().written.get(3),
+            state.borrow().written.get(2),
             Some(ServiceMessage::ParkedPolicy {
                 policy: ParkedPolicy::KeepWaiting
             })
         ));
+
+        // Once connected, a change goes out at once.
+        watch
+            .set_parked_prompt_handling(crate::ParkedPromptHandling::DenyAfterDeadline)
+            .unwrap();
+        assert!(matches!(
+            state.borrow().written.get(3),
+            Some(ServiceMessage::ParkedPolicy {
+                policy: ParkedPolicy::DenyAfterDeadline
+            })
+        ));
+        assert_eq!(state.borrow().fail_calls, 1);
     }
 
     #[test]
