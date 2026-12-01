@@ -84,3 +84,12 @@ at 0. The census now collects only windows of the parked class, whatever the
 number of other windows. A unit test enumerates the test's own desktop and, when
 it holds more than 128 windows, also shows the old enumeration failing there.
 Not yet observed with an installed build.
+
+## Amendment, 2026-12-01: an expired parked prompt is denied
+
+Decision 5 is retired: the AGENTS.md rule it cites was removed on 2026-11-22.
+A parked prompt is still never approved and never reaches the decision path,
+but it no longer waits for a click indefinitely. Unless the PC owner chose to
+keep it, the watch helper ends it as a denial after 120 seconds and the
+history records it as expired. See
+[ADR 0055](0055-an-expired-parked-prompt-is-denied.md).

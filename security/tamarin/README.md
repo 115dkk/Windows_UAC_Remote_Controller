@@ -454,6 +454,37 @@ canary, proof budget or expected verdict changed.
 
 Tuple constructors and cryptography are symbolic; byte-width bounds, Unicode, strict DER/P-256 parsing, signature malleability, constant-time behavior, memory/resource safety, pairing UX, availability/DoS, notification/history effects and actual Windows application of a decision are not proved. The two models do not automatically constitute a composed end-to-end implementation proof.
 
+### Expired parked prompt source binding review (2026-12-01)
+
+ADR 0055 changed `watch.rs`, `watch_transition.rs` and `peer_runtime.rs`.
+
+In `watch.rs` the parked census now returns, for each parked `consent.exe`
+window, its handle, owning process ID and process creation time, and the helper
+remembers when it first counted each window. When the service has sent the
+`DenyAfterDeadline` policy and every parked window of one process has been
+counted for 120 seconds, the helper reopens the input desktop, skips the
+process if that desktop is Winlogon, revalidates image, session, architecture,
+creation time and liveness on a handle opened with terminate rights, and calls
+`TerminateProcess` with `ERROR_CANCELLED`. It reports success only after the
+process has exited, and tries each process once. A helper that has not received
+a policy keeps parked prompts, as before.
+
+`watch_transition.rs` passes two new helper messages, `ParkedExpired` and
+`ParkedCloseFailed`, through unchanged. The parked count, its deduplication,
+the tracked secure-desktop target, settling and heartbeat are unchanged.
+
+`peer_runtime.rs` ignores the two matching watch events (the service runtime
+journals them as `expired` rows and a public diagnostic) and answers two local
+management requests: `QueryParkedPrompts`, admitted like `QueryExternal`, and
+`SetParkedPrompts`, admitted only from the elevated CLI like
+`SetExternalAccess`. Neither travels to or from a peer.
+
+A parked prompt was never a request. It has no binding, decision or lease, and
+ending it can only deny the elevation. The Winlogon census, apply, request
+authorization, phone decisions, the parked notice and lease renewal are
+unchanged. No theorem, rule, canary or expected verdict changed; CI must still
+run the current-source proofs.
+
 ### Ordinary serial witness candidates for ROOT review
 
 These are candidate rule sequences, **not executed/proved traces**. They require no interleaving that the actual exclusive PC owner forbids. `Capture(d)` means `CaptureEligibleDevice` for that current device; `Auth(d)`/`Sign(d)` mean the exact-binding authentication/signing rules. The binding and signatures are public after their Out rules, so the attacker can relay or replay them.
