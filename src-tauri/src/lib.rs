@@ -127,6 +127,8 @@ pub fn run() {
             commands::remove_device,
             commands::set_relay,
             commands::set_external_access,
+            commands::query_parked_prompt_handling,
+            commands::set_parked_prompt_handling,
             taskbar::taskbar_offer,
             taskbar::request_taskbar_pin,
             commands::decide_request,

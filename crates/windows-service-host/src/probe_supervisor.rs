@@ -9,7 +9,7 @@ use std::fmt;
 use windows_prompt_probe::supervision::{HelperMessage, ServiceMessage};
 pub use windows_prompt_probe::{
     ProbeReport, PromptAction,
-    supervision::{ApplyOutcome, GoneReason, ReportOutcome, TargetIdentity},
+    supervision::{ApplyOutcome, GoneReason, ParkedCloseFailure, ReportOutcome, TargetIdentity},
 };
 
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -119,6 +119,12 @@ pub enum WatchEvent {
     ParkedChanged {
         count: u8,
     },
+    ParkedExpired {
+        count: u8,
+    },
+    ParkedCloseFailed {
+        reason: ParkedCloseFailure,
+    },
     HelperRestarted {
         attempt: u32,
     },
@@ -131,6 +137,14 @@ impl fmt::Debug for WatchEvent {
             Self::ParkedChanged { count } => formatter
                 .debug_struct("ParkedChanged")
                 .field("count", count)
+                .finish(),
+            Self::ParkedExpired { count } => formatter
+                .debug_struct("ParkedExpired")
+                .field("count", count)
+                .finish(),
+            Self::ParkedCloseFailed { reason } => formatter
+                .debug_struct("ParkedCloseFailed")
+                .field("reason", reason)
                 .finish(),
             Self::Appeared {
                 report, session, ..
@@ -331,6 +345,13 @@ pub struct WatchSession {
     state: crate::watch_session::WatchMachine,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     inner: Box<dyn WatchAdapter>,
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    parked_policy: windows_prompt_probe::supervision::ParkedPolicy,
+    /// The current helper run has not been sent the policy yet. Its pipe is
+    /// connected only once its first message arrives; a write before that is
+    /// refused as busy and would end the run.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    policy_pending: bool,
     #[cfg(not(any(all(windows, target_pointer_width = "64"), test)))]
     _unconstructible: !,
 }
@@ -354,25 +375,35 @@ impl crate::peer_runtime::prompt::PromptApply for WatchSession {
 }
 
 impl WatchSession {
-    pub fn for_running_service() -> Result<Self, ProbeSupervisorError> {
+    pub fn for_running_service(
+        handling: crate::ParkedPromptHandling,
+    ) -> Result<Self, ProbeSupervisorError> {
         #[cfg(all(windows, target_pointer_width = "64"))]
         {
             Ok(Self::with_adapter(
                 NativeWatchAdapter::new(),
                 std::time::Instant::now(),
+                handling,
             ))
         }
         #[cfg(not(all(windows, target_pointer_width = "64")))]
         {
+            let _ = handling;
             Err(ProbeSupervisorError::UnsupportedPlatform)
         }
     }
 
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-    fn with_adapter(adapter: impl WatchAdapter + 'static, now: std::time::Instant) -> Self {
+    fn with_adapter(
+        adapter: impl WatchAdapter + 'static,
+        now: std::time::Instant,
+        handling: crate::ParkedPromptHandling,
+    ) -> Self {
         Self {
             state: crate::watch_session::WatchMachine::new(now),
             inner: Box::new(adapter),
+            parked_policy: handling.into(),
+            policy_pending: false,
         }
     }
 
@@ -403,10 +434,14 @@ impl WatchSession {
                     self.state.cleanup_confirmed();
                 }
                 match self.inner.launch() {
-                    Ok(finished_at) => self
-                        .state
-                        .launched(now, finished_at)
-                        .map_err(|_| ProbeSupervisorError::InvalidReport)?,
+                    Ok(finished_at) => {
+                        self.state
+                            .launched(now, finished_at)
+                            .map_err(|_| ProbeSupervisorError::InvalidReport)?;
+                        // The pipe connects later, so the policy goes out with the
+                        // run's first message, before any target can reach Apply.
+                        self.policy_pending = true;
+                    }
                     Err(AdapterLaunchError::Refused(error)) => {
                         self.state
                             .launch_refused(error, false, now)
@@ -428,6 +463,21 @@ impl WatchSession {
                 match self.inner.poll() {
                     Ok(AdapterPoll::Pending) => break,
                     Ok(AdapterPoll::Message(message)) => {
+                        // A message proves the pipe is connected. Write the policy
+                        // before this message can expose a target to an Apply caller.
+                        if self.policy_pending {
+                            if self
+                                .inner
+                                .write(ServiceMessage::ParkedPolicy {
+                                    policy: self.parked_policy,
+                                })
+                                .is_err()
+                            {
+                                self.finish_failed_cycle(now);
+                                break;
+                            }
+                            self.policy_pending = false;
+                        }
                         if self
                             .state
                             .ingest(message, self.inner.session(), now)
@@ -471,6 +521,39 @@ impl WatchSession {
         let cleanup_confirmed = cleanup.is_ok() && matches!(reaped, Ok(true)) && !quarantined;
         self.state.failed(now, !cleanup_confirmed);
         cleanup_confirmed
+    }
+
+    // Only the Windows service runtime changes the policy; tests drive it too.
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_parked_prompt_handling(
+        &mut self,
+        handling: crate::ParkedPromptHandling,
+    ) -> Result<(), ProbeSupervisorError> {
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+        {
+            let policy = handling.into();
+            if policy == self.parked_policy {
+                return Ok(());
+            }
+            self.parked_policy = policy;
+            // A run not yet sent its first policy receives the new value then.
+            if self.policy_pending || !self.state.is_running() || self.state.is_shutting_down() {
+                return Ok(());
+            }
+            let message = ServiceMessage::ParkedPolicy { policy };
+            if let Err(error) = self.inner.write(message) {
+                if !self.finish_failed_cycle(std::time::Instant::now()) {
+                    return Err(ProbeSupervisorError::CleanupUnconfirmed);
+                }
+                return Err(error);
+            }
+            Ok(())
+        }
+        #[cfg(not(any(all(windows, target_pointer_width = "64"), test)))]
+        {
+            let _ = handling;
+            Err(ProbeSupervisorError::UnsupportedPlatform)
+        }
     }
 
     pub fn apply(
@@ -738,8 +821,9 @@ mod tests {
             ServiceProbeSupervisor::retry_cleanup;
         let _failure: fn(&ServiceProbeSupervisor) -> Option<ProbeSupervisorError> =
             ServiceProbeSupervisor::quarantined_cause;
-        let _watch_constructor: fn() -> Result<WatchSession, ProbeSupervisorError> =
-            WatchSession::for_running_service;
+        let _watch_constructor: fn(
+            crate::ParkedPromptHandling,
+        ) -> Result<WatchSession, ProbeSupervisorError> = WatchSession::for_running_service;
         let _watch_poll: fn(
             &mut WatchSession,
             std::time::Instant,
@@ -908,6 +992,9 @@ mod tests {
         quarantine_checks: std::collections::VecDeque<bool>,
         shutdown_polls: std::collections::VecDeque<bool>,
         operations: Vec<&'static str>,
+        written: Vec<ServiceMessage>,
+        /// Like the native pipe: connected only after the run's first message.
+        connected: bool,
         launch_calls: usize,
         poll_calls: usize,
         write_calls: usize,
@@ -930,6 +1017,7 @@ mod tests {
             match result {
                 Ok(()) => {
                     state.has_watch_owner = true;
+                    state.connected = false;
                     Ok(state
                         .launch_finished
                         .pop_front()
@@ -945,12 +1033,20 @@ mod tests {
         fn poll(&mut self) -> Result<AdapterPoll, ProbeSupervisorError> {
             let mut state = self.0.borrow_mut();
             state.poll_calls += 1;
-            state.polls.pop_front().unwrap_or(Ok(AdapterPoll::Pending))
+            let polled = state.polls.pop_front().unwrap_or(Ok(AdapterPoll::Pending));
+            if matches!(polled, Ok(AdapterPoll::Message(_))) {
+                state.connected = true;
+            }
+            polled
         }
 
-        fn write(&mut self, _message: ServiceMessage) -> Result<(), ProbeSupervisorError> {
+        fn write(&mut self, message: ServiceMessage) -> Result<(), ProbeSupervisorError> {
             let mut state = self.0.borrow_mut();
             state.write_calls += 1;
+            if !state.connected {
+                return Err(ProbeSupervisorError::ApplyRefused);
+            }
+            state.written.push(message);
             state.writes.pop_front().unwrap_or(Ok(()))
         }
 
@@ -1010,7 +1106,11 @@ mod tests {
         std::rc::Rc<std::cell::RefCell<TestWatchState>>,
     ) {
         let state = std::rc::Rc::new(std::cell::RefCell::new(state));
-        let watch = WatchSession::with_adapter(TestWatchAdapter(state.clone()), began);
+        let watch = WatchSession::with_adapter(
+            TestWatchAdapter(state.clone()),
+            began,
+            crate::ParkedPromptHandling::DenyAfterDeadline,
+        );
         (watch, state)
     }
 
@@ -1227,6 +1327,68 @@ mod tests {
     }
 
     #[test]
+    fn every_helper_session_gets_policy_before_apply_and_changes_are_immediate() {
+        use windows_prompt_probe::supervision::ParkedPolicy;
+
+        let began = Instant::now();
+        let state = TestWatchState {
+            launches: [Ok(()), Ok(())].into(),
+            launch_finished: [began, began + Duration::from_secs(5)].into(),
+            ..TestWatchState::default()
+        };
+        let (mut watch, state) = test_watch(began, state);
+
+        // The pipe is not connected at launch, so nothing may be written yet.
+        watch.poll(began).unwrap();
+        assert_eq!(state.borrow().write_calls, 0);
+        assert!(watch.state.is_running());
+
+        state.borrow_mut().polls.push_back(Ok(appeared(1)));
+        watch.poll(began + Duration::from_millis(1)).unwrap();
+        watch.apply(target(1), PromptAction::Deny, [7; 32]).unwrap();
+        assert!(matches!(
+            state.borrow().written.as_slice(),
+            [
+                ServiceMessage::ParkedPolicy {
+                    policy: ParkedPolicy::DenyAfterDeadline
+                },
+                ServiceMessage::Apply { .. }
+            ]
+        ));
+
+        // A restarted run gets the policy with its own first message, and a
+        // change made before that message is the value it receives.
+        state.borrow_mut().polls.push_back(Ok(AdapterPoll::Exited));
+        watch.poll(began + Duration::from_millis(2)).unwrap();
+        watch.poll(began + Duration::from_millis(5_002)).unwrap();
+        assert_eq!(state.borrow().written.len(), 2);
+        watch
+            .set_parked_prompt_handling(crate::ParkedPromptHandling::KeepWaiting)
+            .unwrap();
+        assert_eq!(state.borrow().written.len(), 2);
+        state.borrow_mut().polls.push_back(Ok(heartbeat()));
+        watch.poll(began + Duration::from_millis(5_003)).unwrap();
+        assert!(matches!(
+            state.borrow().written.get(2),
+            Some(ServiceMessage::ParkedPolicy {
+                policy: ParkedPolicy::KeepWaiting
+            })
+        ));
+
+        // Once connected, a change goes out at once.
+        watch
+            .set_parked_prompt_handling(crate::ParkedPromptHandling::DenyAfterDeadline)
+            .unwrap();
+        assert!(matches!(
+            state.borrow().written.get(3),
+            Some(ServiceMessage::ParkedPolicy {
+                policy: ParkedPolicy::DenyAfterDeadline
+            })
+        ));
+        assert_eq!(state.borrow().fail_calls, 1);
+    }
+
+    #[test]
     fn watch_owner_does_not_reuse_an_old_heartbeat_after_helper_restart() {
         let began = Instant::now();
         let state = TestWatchState {
@@ -1279,7 +1441,7 @@ mod tests {
         let state = TestWatchState {
             launches: [Ok(())].into(),
             launch_finished: [began].into(),
-            writes: [Err(ProbeSupervisorError::HelperFailed(7))].into(),
+            writes: [Ok(()), Err(ProbeSupervisorError::HelperFailed(7))].into(),
             failures: [Err(ProbeSupervisorError::CleanupUnconfirmed)].into(),
             ..TestWatchState::default()
         };

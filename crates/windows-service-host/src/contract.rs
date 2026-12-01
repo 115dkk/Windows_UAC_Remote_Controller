@@ -25,6 +25,8 @@ pub enum Command {
     EmbeddedRelay,
     /// `external auto|forward <port>|fixed <ip:port>`; validated at parse.
     ExternalAccess(direct_network::ExternalAccess),
+    /// `parked deny|keep`; one closed setting value only.
+    ParkedPrompts(ParkedPromptHandling),
     RemoveDevice(approval_protocol::DeviceId),
     Pair(PendingElevationId),
     PairRenderer(RendererInvocation),
@@ -114,6 +116,23 @@ impl RendererInvocation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ParkedPromptHandling {
+    #[default]
+    DenyAfterDeadline,
+    KeepWaiting,
+}
+
+impl From<ParkedPromptHandling> for windows_prompt_probe::supervision::ParkedPolicy {
+    fn from(handling: ParkedPromptHandling) -> Self {
+        match handling {
+            ParkedPromptHandling::DenyAfterDeadline => Self::DenyAfterDeadline,
+            ParkedPromptHandling::KeepWaiting => Self::KeepWaiting,
+        }
+    }
+}
+
 /// Presentation submits only one of these user intents. It does not supply a
 /// boolean administrator claim, helper path or arbitrary command argument.
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -128,6 +147,7 @@ pub enum ServiceControlIntent {
     SetRelay(SocketAddr),
     UseEmbeddedRelay,
     SetExternalAccess(#[serde(with = "external_access_shape")] direct_network::ExternalAccess),
+    SetParkedPrompts(ParkedPromptHandling),
 }
 
 /// The three `ExternalAccess` shapes as snake_case serde values. Decoding
@@ -212,6 +232,7 @@ impl fmt::Debug for Command {
             Self::Relay(_) => "Command::Relay(redacted)",
             Self::EmbeddedRelay => "Command::EmbeddedRelay",
             Self::ExternalAccess(_) => "Command::ExternalAccess(redacted)",
+            Self::ParkedPrompts(_) => "Command::ParkedPrompts",
             Self::RemoveDevice(_) => "Command::RemoveDevice(redacted)",
             Self::Pair(_) => "Command::Pair(redacted)",
             Self::PairRenderer(_) => "Command::PairRenderer(redacted)",
@@ -234,6 +255,7 @@ impl fmt::Debug for ServiceControlIntent {
             Self::SetRelay(_) => "ServiceControlIntent::SetRelay(redacted)",
             Self::UseEmbeddedRelay => "ServiceControlIntent::UseEmbeddedRelay",
             Self::SetExternalAccess(_) => "ServiceControlIntent::SetExternalAccess(redacted)",
+            Self::SetParkedPrompts(_) => "ServiceControlIntent::SetParkedPrompts",
         })
     }
 }
@@ -255,6 +277,8 @@ impl ServiceControlIntent {
             Self::SetExternalAccess(access) => {
                 crate::external_access::cli_argument(access).unwrap_or_else(|| "external".into())
             }
+            Self::SetParkedPrompts(ParkedPromptHandling::DenyAfterDeadline) => "parked deny".into(),
+            Self::SetParkedPrompts(ParkedPromptHandling::KeepWaiting) => "parked keep".into(),
         }
     }
 }
@@ -378,6 +402,16 @@ impl Command {
             return crate::external_access::from_cli(&mode, value)
                 .map(Self::ExternalAccess)
                 .ok_or(ServiceError::InvalidArguments);
+        }
+        if first.as_ref().to_str() == Some("parked") {
+            if third.is_some() || arguments.next().is_some() {
+                return Err(ServiceError::InvalidArguments);
+            }
+            return match second.as_ref().and_then(|value| value.as_ref().to_str()) {
+                Some("deny") => Ok(Self::ParkedPrompts(ParkedPromptHandling::DenyAfterDeadline)),
+                Some("keep") => Ok(Self::ParkedPrompts(ParkedPromptHandling::KeepWaiting)),
+                _ => Err(ServiceError::InvalidArguments),
+            };
         }
         if first.as_ref().to_str() == Some("pair-renderer") {
             if arguments.next().is_some() {
@@ -535,6 +569,8 @@ pub enum ServiceOperation {
     LaunchElevatedHelper,
     WaitElevatedHelper,
     RequestProbe,
+    ReadParkedSetting,
+    WriteParkedSetting,
     ConfigureFirewall,
     RemoveFirewall,
     AcquireMaintenanceLock,
@@ -1028,6 +1064,50 @@ mod tests {
     }
 
     #[test]
+    fn parked_prompt_cli_intent_and_json_are_closed() {
+        for (handling, line, json) in [
+            (
+                ParkedPromptHandling::DenyAfterDeadline,
+                "parked deny",
+                serde_json::json!({"set_parked_prompts": "deny-after-deadline"}),
+            ),
+            (
+                ParkedPromptHandling::KeepWaiting,
+                "parked keep",
+                serde_json::json!({"set_parked_prompts": "keep-waiting"}),
+            ),
+        ] {
+            let command = Command::ParkedPrompts(handling);
+            let intent = ServiceControlIntent::SetParkedPrompts(handling);
+            assert_eq!(Command::parse(line.split(' ')), Ok(command));
+            assert_eq!(intent.argument(), line);
+            assert_eq!(serde_json::to_value(intent).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<ServiceControlIntent>(json).unwrap(),
+                intent
+            );
+        }
+        for arguments in [
+            vec!["parked"],
+            vec!["parked", "wait"],
+            vec!["parked", "DENY"],
+            vec!["parked", "deny", "extra"],
+        ] {
+            assert_eq!(
+                Command::parse(arguments),
+                Err(ServiceError::InvalidArguments)
+            );
+        }
+        for json in [
+            r#"{"set_parked_prompts":"deny"}"#,
+            r#"{"set_parked_prompts":"keep"}"#,
+            r#"{"set_parked_prompts":"unknown"}"#,
+        ] {
+            assert!(serde_json::from_str::<ServiceControlIntent>(json).is_err());
+        }
+    }
+
+    #[test]
     fn renderer_cli_is_exact_three_tokens_canonical_and_nonauthority() {
         let pending = "11".repeat(32);
         let display = "22".repeat(32);
@@ -1331,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn pair_remove_and_relay_are_the_only_two_argument_commands_and_ids_stay_redacted() {
+    fn pair_remove_and_relay_two_argument_commands_keep_ids_redacted() {
         let id = PendingElevationId::from_bytes([0xab; 32]).unwrap();
         let text = id.argument();
         assert_eq!(text, "ab".repeat(32));

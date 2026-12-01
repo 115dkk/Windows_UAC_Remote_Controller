@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { addPluginListener, invoke, isTauri } from '@tauri-apps/api/core';
-import type { AppSnapshot, ControllerBridge, RequestDetailsView } from './contracts';
+import type { AppSnapshot, ControllerBridge, ParkedPromptHandling, RequestDetailsView } from './contracts';
 
 function native<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauri()) {
@@ -17,6 +17,8 @@ export const controllerBridge: ControllerBridge = {
   removeDevice: (deviceId) => native<AppSnapshot>('remove_device', { deviceId }),
   setRelay: (address) => native<AppSnapshot>('set_relay', { address }),
   setExternalAccess: (input) => native<AppSnapshot>('set_external_access', { accessJson: JSON.stringify(input) }),
+  queryParkedPromptHandling: () => native<ParkedPromptHandling>('query_parked_prompt_handling'),
+  setParkedPromptHandling: (handling) => native<AppSnapshot>('set_parked_prompt_handling', { handling }),
   decide: (requestId, decision) => native<AppSnapshot>('decide_request', { requestId, decision }),
   requestDetails: (requestId) => native<RequestDetailsView>('request_details', { requestId }),
   watchRequests: async (notify) => {

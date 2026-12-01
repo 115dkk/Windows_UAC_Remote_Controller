@@ -165,6 +165,15 @@ pub enum DirectConnectionState {
     Stopped,
 }
 
+/// What the service does after a UAC prompt stays parked on the taskbar.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ParkedPromptHandling {
+    #[default]
+    DenyAfterDeadline,
+    KeepWaiting,
+}
+
 /// How the PC learns an address that reaches its relay from outside.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

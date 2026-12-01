@@ -10,6 +10,8 @@ use std::{
 use approval_protocol::DeviceId;
 use direct_network::{CandidateSource, DirectFailure, ExternalAccess};
 
+use crate::ParkedPromptHandling;
+
 pub const MAX_MANAGEMENT_FRAME: usize = 16 * 1024;
 const MAGIC: &[u8; 4] = b"UCMG";
 const VERSION: u8 = 3;
@@ -41,6 +43,12 @@ pub enum ManagementRequest {
     /// Elevated CLI only. The value is validated on both encode and decode.
     SetExternalAccess {
         access: ExternalAccess,
+    },
+    /// Separate optional read, like `QueryExternal`; older services refuse it.
+    QueryParkedPrompts,
+    /// Elevated CLI only. The closed value is checked on both encode and decode.
+    SetParkedPrompts {
+        handling: ParkedPromptHandling,
     },
 }
 
@@ -252,8 +260,26 @@ fn watcher_refusal_byte(refusal: WatcherRefusal) -> u8 {
     }
 }
 
+fn parked_handling(value: u8) -> Result<ParkedPromptHandling, ManagementCodecError> {
+    match value {
+        1 => Ok(ParkedPromptHandling::DenyAfterDeadline),
+        2 => Ok(ParkedPromptHandling::KeepWaiting),
+        _ => Err(ManagementCodecError::Malformed),
+    }
+}
+
+fn parked_handling_byte(handling: ParkedPromptHandling) -> u8 {
+    match handling {
+        ParkedPromptHandling::DenyAfterDeadline => 1,
+        ParkedPromptHandling::KeepWaiting => 2,
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub enum ManagementResponse {
+    ParkedPromptStatus {
+        handling: ParkedPromptHandling,
+    },
     WatcherStatus {
         health: WatcherHealth,
     },
@@ -299,6 +325,10 @@ pub enum ManagementResponse {
 impl fmt::Debug for ManagementResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ParkedPromptStatus { handling } => f
+                .debug_struct("ManagementResponse::ParkedPromptStatus")
+                .field("handling", handling)
+                .finish(),
             Self::WatcherStatus { health } => f
                 .debug_struct("ManagementResponse::WatcherStatus")
                 .field("health", health)
@@ -343,10 +373,15 @@ pub fn encode_request(request: &ManagementRequest) -> Result<Vec<u8>, Management
         ManagementRequest::QueryExternal => writer.byte(6),
         ManagementRequest::QueryListener => writer.byte(8),
         ManagementRequest::QueryWatcher => writer.byte(9),
+        ManagementRequest::QueryParkedPrompts => writer.byte(10),
         ManagementRequest::UseEmbeddedRelay => writer.byte(4),
         ManagementRequest::SetExternalAccess { access } => {
             writer.byte(7);
             writer.external_access(*access)?;
+        }
+        ManagementRequest::SetParkedPrompts { handling } => {
+            writer.byte(11);
+            writer.byte(parked_handling_byte(*handling));
         }
         ManagementRequest::RemoveDevice { device } => {
             writer.byte(2);
@@ -370,9 +405,13 @@ pub fn decode_request(bytes: &[u8]) -> Result<ManagementRequest, ManagementCodec
         6 => ManagementRequest::QueryExternal,
         8 => ManagementRequest::QueryListener,
         9 => ManagementRequest::QueryWatcher,
+        10 => ManagementRequest::QueryParkedPrompts,
         4 => ManagementRequest::UseEmbeddedRelay,
         7 => ManagementRequest::SetExternalAccess {
             access: reader.external_access()?,
+        },
+        11 => ManagementRequest::SetParkedPrompts {
+            handling: parked_handling(reader.byte()?)?,
         },
         2 => ManagementRequest::RemoveDevice {
             device: DeviceId::from_bytes(reader.array()?)
@@ -390,6 +429,10 @@ pub fn decode_request(bytes: &[u8]) -> Result<ManagementRequest, ManagementCodec
 pub fn encode_response(response: &ManagementResponse) -> Result<Vec<u8>, ManagementCodecError> {
     let mut writer = Writer::new();
     match response {
+        ManagementResponse::ParkedPromptStatus { handling } => {
+            writer.byte(0x88);
+            writer.byte(parked_handling_byte(*handling));
+        }
         ManagementResponse::WatcherStatus { health } => {
             writer.byte(0x87);
             match health {
@@ -547,6 +590,9 @@ pub fn encode_response(response: &ManagementResponse) -> Result<Vec<u8>, Managem
 pub fn decode_response(bytes: &[u8]) -> Result<ManagementResponse, ManagementCodecError> {
     let mut reader = Reader::new(bytes)?;
     let value = match reader.byte()? {
+        0x88 => ManagementResponse::ParkedPromptStatus {
+            handling: parked_handling(reader.byte()?)?,
+        },
         0x87 => {
             let state = reader.byte()?;
             let refusal = reader.byte()?;
@@ -1026,6 +1072,7 @@ mod tests {
         for request in [
             ManagementRequest::Query,
             ManagementRequest::QueryWatcher,
+            ManagementRequest::QueryParkedPrompts,
             ManagementRequest::UseEmbeddedRelay,
             ManagementRequest::RemoveDevice { device: device(1) },
             ManagementRequest::SetRelay { address },
@@ -1035,6 +1082,9 @@ mod tests {
             assert!(wire.len() <= MAX_MANAGEMENT_FRAME);
         }
         let responses = [
+            ManagementResponse::ParkedPromptStatus {
+                handling: ParkedPromptHandling::DenyAfterDeadline,
+            },
             ManagementResponse::WatcherStatus {
                 health: WatcherHealth::Running,
             },
@@ -1422,6 +1472,53 @@ mod tests {
         ] {
             assert!(decode_response(wire).is_err());
         }
+    }
+
+    #[test]
+    fn parked_prompt_requests_and_response_use_closed_new_tags() {
+        assert_eq!(
+            encode_request(&ManagementRequest::QueryParkedPrompts).unwrap(),
+            b"UCMG\x03\x0a"
+        );
+        assert_eq!(
+            decode_request(b"UCMG\x03\x0a"),
+            Ok(ManagementRequest::QueryParkedPrompts)
+        );
+        assert!(decode_request(b"UCMG\x03\x0a\x00").is_err());
+
+        for (handling, byte) in [
+            (ParkedPromptHandling::DenyAfterDeadline, 1),
+            (ParkedPromptHandling::KeepWaiting, 2),
+        ] {
+            let request = ManagementRequest::SetParkedPrompts { handling };
+            let request_wire = vec![b'U', b'C', b'M', b'G', 3, 11, byte];
+            assert_eq!(encode_request(&request).unwrap(), request_wire);
+            assert_eq!(decode_request(&request_wire), Ok(request));
+
+            let response = ManagementResponse::ParkedPromptStatus { handling };
+            let response_wire = vec![b'U', b'C', b'M', b'G', 3, 0x88, byte];
+            assert_eq!(encode_response(&response).unwrap(), response_wire);
+            assert_eq!(decode_response(&response_wire), Ok(response));
+        }
+
+        for value in [0, 3, u8::MAX] {
+            assert_eq!(
+                decode_request(&[b'U', b'C', b'M', b'G', 3, 11, value]),
+                Err(ManagementCodecError::Malformed)
+            );
+            assert_eq!(
+                decode_response(&[b'U', b'C', b'M', b'G', 3, 0x88, value]),
+                Err(ManagementCodecError::Malformed)
+            );
+        }
+        assert_eq!(
+            decode_request(b"UCMG\x03\x0b"),
+            Err(ManagementCodecError::Malformed)
+        );
+        assert_eq!(
+            decode_response(b"UCMG\x03\x88"),
+            Err(ManagementCodecError::Malformed)
+        );
     }
 
     fn public() -> SocketAddr {

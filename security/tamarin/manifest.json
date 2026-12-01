@@ -32,15 +32,15 @@
     },
     {
       "path": "crates/windows-service-host/src/peer_runtime.rs",
-      "sha256": "c832b2e1bd92f64a998e33e94bb81330680aadcf6acccb2733c122bbcfc3ae2c"
+      "sha256": "23bd58953adee5b9d2dff2c02097d61b32a55699847d4b10cf999250518c759f"
     },
     {
       "path": "crates/windows-prompt-probe/src/ffi/watch.rs",
-      "sha256": "468cc88d13cc84f343a6afb3c22e4e88a62ad2140025ced705d5c1192dd777c4"
+      "sha256": "430c13b58c90eb9d7d780f72f7b1161d43d744d6e0bde39e409aeb3f4f78855f"
     },
     {
       "path": "crates/windows-prompt-probe/src/ffi/watch_transition.rs",
-      "sha256": "11f5c98e64462ceda7a55a3d996e7b4dc2451df5533203531f82e093eebb6008"
+      "sha256": "137d9c091acabd3dc34f0bb94b2c489e4a5407329850693d3b268a8810ad1726"
     },
     {
       "path": "crates/phone-request-core/src/inbox.rs",

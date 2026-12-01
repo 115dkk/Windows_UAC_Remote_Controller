@@ -239,6 +239,17 @@ impl WatchMachine {
                 }
                 self.enqueue(WatchObservation::Event(WatchEvent::ParkedChanged { count }))
             }
+            HelperMessage::ParkedExpired { count } => {
+                if !(1..=MAX_PARKED_PROMPTS).contains(&count) {
+                    return Err(MessageError::Protocol);
+                }
+                self.enqueue(WatchObservation::Event(WatchEvent::ParkedExpired { count }))
+            }
+            HelperMessage::ParkedCloseFailed { reason } => {
+                self.enqueue(WatchObservation::Event(WatchEvent::ParkedCloseFailed {
+                    reason,
+                }))
+            }
         }?;
         self.last_message = self.last_message.max(now);
         self.failures = 0;
@@ -428,7 +439,7 @@ mod tests {
     use super::*;
     use windows_prompt_probe::{
         LabelKind, ProbeCounts, ProbeReport, PromptContentObservation, PromptLabel,
-        supervision::{GoneReason, RefusalReason},
+        supervision::{GoneReason, ParkedCloseFailure, RefusalReason},
     };
 
     fn target(sequence: u32) -> TargetIdentity {
@@ -538,6 +549,52 @@ mod tests {
         assert!(machine.heartbeat_expired(now + Duration::from_secs(15)));
         assert_eq!(machine.last_sequence, 0);
         assert!(machine.tracked.is_none());
+    }
+
+    #[test]
+    fn parked_expiry_and_close_failures_refresh_liveness_and_keep_closed_values() {
+        let began = Instant::now();
+        let mut machine = running_machine(began);
+        let expiry_at = began + Duration::from_secs(14);
+        machine
+            .ingest(HelperMessage::ParkedExpired { count: 2 }, 4, expiry_at)
+            .unwrap();
+        let failure_at = expiry_at + Duration::from_secs(14);
+        machine
+            .ingest(
+                HelperMessage::ParkedCloseFailed {
+                    reason: ParkedCloseFailure::StillRunning,
+                },
+                4,
+                failure_at,
+            )
+            .unwrap();
+        assert_eq!(
+            drain_events(&mut machine),
+            vec![
+                WatchEvent::ParkedExpired { count: 2 },
+                WatchEvent::ParkedCloseFailed {
+                    reason: ParkedCloseFailure::StillRunning,
+                },
+            ]
+        );
+        assert!(!machine.heartbeat_expired(failure_at + Duration::from_secs(14)));
+        assert!(machine.heartbeat_expired(failure_at + Duration::from_secs(15)));
+        assert_eq!(machine.last_sequence, 0);
+        assert!(machine.tracked.is_none());
+    }
+
+    #[test]
+    fn parked_expiry_rejects_zero_and_values_over_the_census_bound() {
+        let now = Instant::now();
+        for count in [0, MAX_PARKED_PROMPTS + 1] {
+            let mut machine = running_machine(now);
+            assert_eq!(
+                machine.ingest(HelperMessage::ParkedExpired { count }, 4, now),
+                Err(MessageError::Protocol)
+            );
+            assert!(drain_events(&mut machine).is_empty());
+        }
     }
 
     #[test]

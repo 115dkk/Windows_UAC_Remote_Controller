@@ -18,6 +18,7 @@ mod pairing_client;
 pub(crate) mod pairing_diagnostics;
 #[cfg(target_pointer_width = "64")]
 mod pairing_peer;
+mod parked_setting;
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod probe_supervisor;
 #[cfg(target_pointer_width = "64")]
@@ -99,6 +100,7 @@ pub(crate) use filesystem::{
     verify_repair_target, write_all_and_flush,
 };
 pub(crate) use maintenance::{MaintenanceGuard, acquire as acquire_maintenance};
+pub(crate) use parked_setting::{read_parked_prompt_handling, write_parked_prompt_handling};
 pub(crate) use security::{
     harden_repair_dll_search, harden_service, require_elevated, verify_service_security,
 };

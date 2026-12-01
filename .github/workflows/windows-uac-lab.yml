@@ -98,7 +98,7 @@ jobs:
         shell: powershell
         run: ./tools/prepare-pairing-e2e.ps1 -CompileOnly
       - name: Check private fixture lifecycle and closed diagnostics
-        run: node --test tools/ci-private-child.test.mjs tools/ci-fixture-diagnostics.test.mjs tools/windows-ci-powershell.test.mjs tools/ci-operator-process.test.mjs
+        run: node --test tools/ci-private-child.test.mjs tools/ci-fixture-diagnostics.test.mjs tools/windows-ci-powershell.test.mjs tools/ci-operator-process.test.mjs tools/windows-uac-cancel-verdict.test.mjs
       - name: Restore compilation inputs for the lab profile only
         id: lab-compile-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5, Node24
@@ -316,8 +316,8 @@ jobs:
           net.exe user $labUser | Select-String 'Local Group Memberships' | Out-String | Tee-Object -FilePath "$env:LAB_EVIDENCE/lab-user-groups.txt"
           $labCredential = New-Object System.Management.Automation.PSCredential($labUser, (ConvertTo-SecureString $labPassword -AsPlainText -Force))
           @(
+            'param([Parameter(Mandatory)][string]$log)',
             '$ErrorActionPreference = ''Stop''',
-            ('$log = ''{0}''' -f $requestLog),
             '$identity = [Security.Principal.WindowsIdentity]::GetCurrent()',
             '$principal = New-Object Security.Principal.WindowsPrincipal($identity)',
             '"user={0} elevated={1} session={2}" -f $identity.Name, $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator), (Get-Process -Id $PID).SessionId | Out-File -FilePath $log -Append -Encoding utf8',
@@ -325,7 +325,9 @@ jobs:
             '  $child = Start-Process -FilePath cmd.exe -ArgumentList ''/c'', ''timeout'', ''/t'', ''100'', ''/nobreak'' -Verb RunAs -PassThru',
             '  "started elevated child pid={0}" -f $child.Id | Out-File -FilePath $log -Append -Encoding utf8',
             '} catch {',
-            '  "request failed: {0}" -f $_.Exception.Message | Out-File -FilePath $log -Append -Encoding utf8',
+            '  $native = $_.Exception; while ($native -and $native -isnot [ComponentModel.Win32Exception]) { $native = $native.InnerException }',
+            '  $code = if ($native) { $native.NativeErrorCode } else { -1 }',
+            '  "request failed: code={0} {1}" -f $code, $_.Exception.Message | Out-File -FilePath $log -Append -Encoding utf8',
             '  exit 3',
             '}'
           ) | Set-Content -Path $requestScript -Encoding ascii
@@ -334,7 +336,7 @@ jobs:
           $probeStartedUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
           $requestStarted = $false
           try {
-            $request = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $requestScript -Credential $labCredential -WorkingDirectory $publicDir -PassThru
+            $request = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $requestScript, '-log', $requestLog -Credential $labCredential -WorkingDirectory $publicDir -PassThru
             "secondary logon started powershell pid={0}" -f $request.Id | Tee-Object -FilePath "$env:LAB_EVIDENCE/secondary-logon.txt"
             $requestStarted = $true
           } catch {
@@ -373,7 +375,48 @@ jobs:
           Write-Output "$verdict (started_unix_ms=$probeStartedUnixMs request_started=$requestStarted consent_observed=$([bool]$consent))"
           $verdict | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Get-Process | Where-Object { $_.Name -in 'consent', 'cmd', 'powershell', 'uac-service', 'uac-prompt-probe' } | Select-Object Id, Name, SessionId, StartTime | Format-Table -AutoSize | Out-String | Set-Content -Path "$env:LAB_EVIDENCE/processes-after-probe.txt"
-          # Dismiss the prompt without approving: end consent.exe (SYSTEM-owned; the runner holds SeDebugPrivilege).
+          # ADR 0055: the service ends an expired parked prompt by terminating its consent.exe with ERROR_CANCELLED.
+          # This runner cannot park a prompt (ADR 0051), so the same termination dismisses this secure-desktop
+          # prompt to show what AppInfo makes of it: the requester is not elevated, consent.exe exits with the
+          # given code, and the next request still reaches the watcher instead of queueing behind a dead prompt.
+          $cancelResult = @(& "$env:GITHUB_WORKSPACE/tools/windows-uac-consent-cancel.ps1")
+          $cancelResult | Tee-Object -FilePath "$env:LAB_EVIDENCE/consent-cancel.txt"
+          for ($i = 0; $i -lt 20; $i++) {
+            if ((Test-Path -LiteralPath $requestLog) -and (Select-String -LiteralPath $requestLog -Pattern '^(request failed|started elevated child)' -Quiet)) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -LiteralPath $requestLog) { Copy-Item -LiteralPath $requestLog -Destination "$env:LAB_EVIDENCE/elevation-request-after-cancel.log"; Get-Content -LiteralPath $requestLog }
+          Start-Sleep -Seconds 3
+          $nextRequestLog = Join-Path $publicDir 'uac-lab-elevation-request-next.log'
+          $nextStartedUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          $nextStarted = $false
+          try {
+            $nextRequest = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $requestScript, '-log', $nextRequestLog -Credential $labCredential -WorkingDirectory $publicDir -PassThru
+            "secondary logon started the next request: powershell pid={0}" -f $nextRequest.Id | Tee-Object -FilePath "$env:LAB_EVIDENCE/secondary-logon-next.txt"
+            $nextStarted = $true
+          } catch {
+            "secondary logon failed for the next request: {0}" -f $_.Exception.Message | Tee-Object -FilePath "$env:LAB_EVIDENCE/secondary-logon-next.txt"
+          }
+          $nextConsent = $null
+          for ($i = 0; $i -lt 80 -and $nextStarted; $i++) {
+            $nextConsent = Get-Process -Name consent -ErrorAction SilentlyContinue
+            if ($nextConsent) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          $nextVerdict = 'probe_observed=false'
+          for ($i = 0; $i -lt 40 -and $nextConsent; $i++) {
+            $nextVerdict = & "$env:GITHUB_WORKSPACE/tools/windows-uac-probe-observation.ps1" -JournalPath $journal -StartedUnixMs $nextStartedUnixMs -RequestStarted:$nextStarted -ConsentObserved:([bool]$nextConsent)
+            if ($nextVerdict -eq 'probe_observed=true') { break }
+            Start-Sleep -Milliseconds 500
+          }
+          Write-Output "next request: started=$nextStarted consent=$([bool]$nextConsent) $nextVerdict"
+          & "$env:GITHUB_WORKSPACE/tools/windows-uac-consent-cancel.ps1" | Tee-Object -FilePath "$env:LAB_EVIDENCE/consent-cancel-next.txt"
+          if (Test-Path -LiteralPath $nextRequestLog) { Copy-Item -LiteralPath $nextRequestLog -Destination "$env:LAB_EVIDENCE/elevation-request-next.log" }
+          $cancelVerdict = & "$env:GITHUB_WORKSPACE/tools/windows-uac-cancel-verdict.ps1" -CancelResult $cancelResult -RequestLogPath $requestLog -NextRequestObserved:($nextVerdict -eq 'probe_observed=true')
+          if ($cancelVerdict -notin @('cancel_verified=true', 'cancel_verified=false')) { throw "Unexpected cancel verdict: $cancelVerdict" }
+          Write-Output $cancelVerdict
+          $cancelVerdict | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          # Leave no prompt behind for later steps.
           Get-Process -Name consent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           exit 0
       - name: Collect service data, journal and diagnostics (read-only copies)
@@ -403,11 +446,11 @@ jobs:
           if (Test-Path -LiteralPath $exe) { & $exe stop | Set-Content -Path "$env:LAB_EVIDENCE/stop.json"; & $exe status | Set-Content -Path "$env:LAB_EVIDENCE/status-final.json" }
           sc.exe stop UacRemoteController | Out-Null
           exit 0
-      - name: Fail the job unless the product reached Running and the watcher observed the consent prompt
-        if: ${{ always() && (steps.start.outputs.product_running != 'true' || steps.probe.outputs.probe_observed != 'true') }}
+      - name: Fail the job unless the product reached Running, the watcher observed the consent prompt and ending consent.exe denied it
+        if: ${{ always() && (steps.start.outputs.product_running != 'true' || steps.probe.outputs.probe_observed != 'true' || steps.probe.outputs.cancel_verified != 'true') }}
         shell: pwsh
         run: |
-          Write-Output "product_running=${{ steps.start.outputs.product_running }} probe_observed=${{ steps.probe.outputs.probe_observed }} experiment_running=${{ steps.experiment.outputs.running }}"
+          Write-Output "product_running=${{ steps.start.outputs.product_running }} probe_observed=${{ steps.probe.outputs.probe_observed }} cancel_verified=${{ steps.probe.outputs.cancel_verified }} experiment_running=${{ steps.experiment.outputs.running }}"
           exit 1
       - name: Retain the lab evidence
         if: ${{ always() }}

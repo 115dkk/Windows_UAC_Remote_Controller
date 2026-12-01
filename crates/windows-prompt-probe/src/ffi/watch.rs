@@ -4,8 +4,8 @@
 //! The authenticated pipe peer and absolute lifetime are fixed before this runs.
 
 use super::{
-    Candidate, candidate_for, enumerate_matching_without_budget, enumerate_without_budget,
-    object_name, parked_candidate_for,
+    Candidate, candidate_for, end_parked_prompt, enumerate_matching_without_budget,
+    enumerate_without_budget, object_name, parked_candidate_for,
     pipe_client::{WatchChannel, WatchRead},
     resources::{CleanupLog, OwnedDesktop},
     security, system_consent_path, uia, verify_input_desktop, verify_window_station,
@@ -16,9 +16,10 @@ use super::{
 };
 use crate::{
     NativeOperation, ProbeCounts, ProbeFailure, ProbeReport,
+    parked_expiry::{ParkedExpiry, ParkedWindow},
     supervision::{
-        ApplyOutcome, HelperMessage, MAX_PARKED_PROMPTS, RefusalReason, ServiceMessage,
-        TargetIdentity,
+        ApplyOutcome, HelperMessage, MAX_PARKED_PROMPTS, PARKED_DEADLINE, ParkedPolicy,
+        RefusalReason, ServiceMessage, TargetIdentity,
     },
 };
 use std::{
@@ -61,11 +62,18 @@ pub(super) fn run(
     lab_note!("watch helper started: session={session} own_pid={own_pid}");
     let mut state = WatchState::new(Instant::now());
     let mut last_desktop = String::new();
+    // Until the service says otherwise, parked prompts are left alone.
+    let mut parked_policy = ParkedPolicy::KeepWaiting;
+    let mut parked_expiry = ParkedExpiry::new();
 
     while began.elapsed() < MAX_LIFETIME {
         recheck_peer()?;
         match channel.poll_read()? {
             WatchRead::Message(ServiceMessage::Stop) | WatchRead::Eof => break,
+            WatchRead::Message(ServiceMessage::ParkedPolicy { policy }) => {
+                lab_note!("parked policy: {policy:?}");
+                parked_policy = policy;
+            }
             WatchRead::Message(ServiceMessage::Apply {
                 target,
                 action,
@@ -138,11 +146,20 @@ pub(super) fn run(
             state = publish_observation(channel, state, Observation::DesktopChanged)?;
             if state.parked_census_due(Instant::now()) {
                 let attempted_at = Instant::now();
-                let count = scoped_parked_census(desktop.raw(), session, &image, cleanup).ok();
-                if count.is_none() {
-                    // An optional census failure keeps the previous count.
+                let census = scoped_parked_census(desktop.raw(), session, &image, cleanup).ok();
+                if let Some(windows) = &census {
+                    // Observe every successful census even while the current policy
+                    // keeps waiting, so a later policy change retains first-seen time.
+                    parked_expiry.observe(attempted_at, windows);
+                } else {
+                    // An optional census failure keeps both the previous count and
+                    // expiry state.
                     lab_note!("parked prompt census failed; retaining count");
                 }
+                let count = census
+                    .as_ref()
+                    .map(|windows| u8::try_from(windows.len()).map_err(|_| ()))
+                    .transpose()?;
                 state = publish_observation(
                     channel,
                     state,
@@ -151,6 +168,67 @@ pub(super) fn run(
                         count,
                     },
                 )?;
+
+                if parked_policy == ParkedPolicy::DenyAfterDeadline && census.is_some() {
+                    let due = parked_expiry.due(Instant::now(), PARKED_DEADLINE);
+                    let mut expired = 0u8;
+                    for process in due {
+                        lab_note!(
+                            "parked deadline reached: pid={} created={} windows={}",
+                            process.pid,
+                            process.created,
+                            process.windows
+                        );
+                        match parked_close_allowed(cleanup) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // A real click may just have switched to the secure
+                                // desktop. Leave every remaining process unattempted.
+                                lab_note!("parked close skipped: input desktop is Winlogon");
+                                break;
+                            }
+                            Err(()) => {
+                                lab_note!("parked close skipped: input desktop recheck failed");
+                                break;
+                            }
+                        }
+                        parked_expiry.mark_attempted(process.pid, process.created);
+                        match end_parked_prompt(
+                            process.pid,
+                            process.created,
+                            session,
+                            &image,
+                            cleanup,
+                        ) {
+                            Ok(()) => {
+                                expired = expired.checked_add(process.windows).ok_or(())?;
+                                lab_note!(
+                                    "parked close succeeded: pid={} windows={}",
+                                    process.pid,
+                                    process.windows
+                                );
+                            }
+                            Err(reason) => {
+                                lab_note!(
+                                    "parked close failed: pid={} reason={reason:?}",
+                                    process.pid
+                                );
+                                state = publish_observation(
+                                    channel,
+                                    state,
+                                    Observation::ParkedCloseFailed { reason },
+                                )?;
+                            }
+                        }
+                    }
+                    if expired > 0 {
+                        state = publish_observation(
+                            channel,
+                            state,
+                            Observation::ParkedExpired { count: expired },
+                        )?;
+                    }
+                }
             }
         } else {
             if let Err(error) = verify_input_desktop(desktop.raw()) {
@@ -235,12 +313,21 @@ fn open_input_desktop(cleanup: &CleanupLog) -> Result<OwnedDesktop> {
     OwnedDesktop::acquired(raw, cleanup).map_err(|_| ())
 }
 
+/// Reopens the current input desktop immediately before a parked-process close.
+/// `false` means a real click has switched Windows to the secure desktop.
+fn parked_close_allowed(cleanup: &CleanupLog) -> Result<bool> {
+    let desktop = open_input_desktop(cleanup)?;
+    let name =
+        object_name(HANDLE(desktop.raw().0), NativeOperation::DesktopName).map_err(|_| ())?;
+    Ok(!name.eq_ignore_ascii_case("Winlogon"))
+}
+
 fn scoped_parked_census(
     desktop: HDESK,
     session: u32,
     image: &[u16],
     cleanup: &CleanupLog,
-) -> Result<u8> {
+) -> Result<Vec<ParkedWindow>> {
     let token = desktop.0 as usize;
     let cleanup = Arc::clone(cleanup);
     std::thread::scope(|scope| {
@@ -256,7 +343,7 @@ fn worker_parked_census(
     session: u32,
     image: &[u16],
     cleanup: &CleanupLog,
-) -> Result<u8> {
+) -> Result<Vec<ParkedWindow>> {
     security::reject_impersonation(cleanup).map_err(|_| ())?;
     // SAFETY: private token is a parent-owned HDESK retained through this scoped join.
     let desktop = HDESK(token as *mut c_void);
@@ -267,17 +354,19 @@ fn worker_parked_census(
     // admits, so only windows of the parked class are collected.
     let windows =
         enumerate_matching_without_budget(desktop, parked_class_matches).map_err(|_| ())?;
-    let mut count = 0u8;
+    let mut parked = Vec::with_capacity(usize::from(MAX_PARKED_PROMPTS));
     for hwnd in windows {
-        if parked_candidate_for(hwnd, session, image, cleanup).map_err(|_| ())? {
-            count = count.saturating_add(1).min(MAX_PARKED_PROMPTS);
-            if count == MAX_PARKED_PROMPTS {
+        if let Some(candidate) =
+            parked_candidate_for(hwnd, session, image, cleanup).map_err(|_| ())?
+        {
+            parked.push(candidate);
+            if parked.len() == usize::from(MAX_PARKED_PROMPTS) {
                 break;
             }
         }
     }
-    lab_note!("parked prompt candidates: {count}");
-    Ok(count)
+    lab_note!("parked prompt candidates: {}", parked.len());
+    Ok(parked)
 }
 
 /// Any other window on the desktop is simply not a match: a long class name

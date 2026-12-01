@@ -34,6 +34,23 @@ use std::{
 use windows_identity::{IdentityError, PcIdentityKey};
 
 pub(crate) static PROBE_REQUESTS: ProbeAdmission = ProbeAdmission::new();
+static PENDING_PARKED_HANDLING: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn notify_parked_prompt_handling_changed(handling: crate::ParkedPromptHandling) {
+    let value = match handling {
+        crate::ParkedPromptHandling::DenyAfterDeadline => 1,
+        crate::ParkedPromptHandling::KeepWaiting => 2,
+    };
+    PENDING_PARKED_HANDLING.store(value, Ordering::Release);
+}
+
+fn take_parked_prompt_handling_change() -> Option<crate::ParkedPromptHandling> {
+    match PENDING_PARKED_HANDLING.swap(0, Ordering::AcqRel) {
+        1 => Some(crate::ParkedPromptHandling::DenyAfterDeadline),
+        2 => Some(crate::ParkedPromptHandling::KeepWaiting),
+        _ => None,
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum WorkerEvent {
@@ -665,6 +682,12 @@ fn run(
             .read_external_access()
             .map_err(|error| error.at_startup(EXTERNAL_ACCESS_STAGE))?,
     );
+    // An optional preference must not keep the service from starting: a value
+    // that cannot be read falls back to the default, as a missing one does.
+    let parked_prompt_handling = ffi::read_parked_prompt_handling().unwrap_or_default();
+    // A previous in-process change notification cannot apply to this new service
+    // lifetime; the just-read machine setting is authoritative at startup.
+    let _ = take_parked_prompt_handling_change();
     let registry = match origin {
         IdentityOrigin::Existing => ServiceRegistry::open_existing(&identity, trust_directory),
         IdentityOrigin::CreatedNow | IdentityOrigin::ResumedInitial => {
@@ -732,8 +755,10 @@ fn run(
             // The watcher owner keeps first creation, restart cleanup and health
             // together. A refusal is observed and retried without ending service.
             let watcher_now = Instant::now();
-            watch =
-                Some(WatchSession::for_running_service().map_err(|_| RuntimeFailure::watcher())?);
+            watch = Some(
+                WatchSession::for_running_service(parked_prompt_handling)
+                    .map_err(|_| RuntimeFailure::watcher())?,
+            );
             let observations = watch
                 .as_mut()
                 .ok_or(RuntimeFailure::watcher())?
@@ -764,6 +789,13 @@ fn run(
                     };
                     session.observe_activity(records);
                     last_activity_read = Some(Instant::now());
+                }
+                if let Some(handling) = take_parked_prompt_handling_change()
+                    && let Some(watcher) = watch.as_mut()
+                {
+                    // A write failure has already ended and scheduled the helper
+                    // cycle through the same cleanup path as a failed Apply.
+                    let _ = watcher.set_parked_prompt_handling(handling);
                 }
                 let observations = match watch.as_mut() {
                     Some(watcher) => watcher
@@ -1052,6 +1084,18 @@ fn process_watch_observations(
                 session
                     .set_parked_prompts(count, at)
                     .map_err(runtime_session_failure)?;
+            }
+            WatchObservation::Event(crate::WatchEvent::ParkedExpired { count }) => {
+                for _ in 0..count {
+                    append(journal, ActivityEvent::Request(RequestOutcome::Expired))?;
+                }
+            }
+            WatchObservation::Event(crate::WatchEvent::ParkedCloseFailed { reason }) => {
+                crate::public_diagnostics::record(
+                    crate::public_diagnostics::Event::ParkedCloseFailed {
+                        reason: reason.into(),
+                    },
+                );
             }
             WatchObservation::Event(event) => {
                 let progress = session

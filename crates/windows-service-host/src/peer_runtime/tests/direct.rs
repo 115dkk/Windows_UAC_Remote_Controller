@@ -502,6 +502,52 @@ fn watcher_read_is_a_medium_client_query_of_current_health() {
 }
 
 #[cfg(all(windows, target_pointer_width = "64"))]
+#[test]
+fn parked_prompt_read_is_a_gui_query_and_its_mutation_is_elevated_cli_only() {
+    use crate::{
+        ffi::ManagementClientClass,
+        management_protocol::{ManagementRequest, ManagementResponse},
+    };
+    exercise(|session, _, _, _| {
+        let expected = crate::ffi::read_parked_prompt_handling().unwrap();
+        assert_eq!(
+            session
+                .handle_management(
+                    ManagementClientClass::GuiMedium,
+                    ManagementRequest::QueryParkedPrompts,
+                )
+                .unwrap(),
+            Some(ManagementResponse::ParkedPromptStatus { handling: expected })
+        );
+        assert!(matches!(
+            session
+                .handle_management(
+                    ManagementClientClass::GuiMedium,
+                    ManagementRequest::SetParkedPrompts {
+                        handling: crate::ParkedPromptHandling::KeepWaiting,
+                    },
+                )
+                .unwrap(),
+            Some(ManagementResponse::Refused(_))
+        ));
+        // This fixture is not the registered service process, so even the
+        // elevated-client class cannot reach the registry write.
+        assert!(matches!(
+            session
+                .handle_management(
+                    ManagementClientClass::CliElevated,
+                    ManagementRequest::SetParkedPrompts {
+                        handling: crate::ParkedPromptHandling::KeepWaiting,
+                    },
+                )
+                .unwrap(),
+            Some(ManagementResponse::Refused(_))
+        ));
+        assert_eq!(crate::ffi::read_parked_prompt_handling().unwrap(), expected);
+    });
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
 fn external_status(
     session: &mut ServiceSession<'_>,
     class: crate::ffi::ManagementClientClass,

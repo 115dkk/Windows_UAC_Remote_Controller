@@ -19,6 +19,7 @@ import { useDecisionReceipts } from './decisionFeedback';
 import { usePcConnectionClock } from './pcConnection';
 import { EmptyState, MobileNotices, ServicePanel } from './StatusPanels';
 import { ExternalAccessPanel } from './ExternalAccessPanel';
+import { ParkedPromptSection } from './ParkedPromptSettings';
 import { useController } from './useController';
 import { tr, useLanguage } from './i18n';
 import { LanguageSettings } from './LanguageSettings';
@@ -146,6 +147,7 @@ export function App({ bridge, initialPage, taskbarClient }: { bridge: Controller
         : <WatcherNotice snapshot={snapshot} stale={stale} />)}
       <div className={`global-feedback ${feedback ? 'has-feedback' : ''}`} role="status" aria-live="polite" aria-atomic="true">{feedback}</div>
       {!phone && page === 'status' && <ServicePanel snapshot={snapshot} disabled={disabled} stale={stale} onAction={serviceAction} onOpenNetwork={() => navigate('network')} />}
+      {!phone && page === 'status' && <ParkedPromptSection bridge={bridge} snapshot={snapshot} disabled={disabled} onSave={(handling) => controller.run({ kind: 'parked-prompts', handling })} />}
       {!phone && page === 'status' && <TaskbarSuggestion client={taskbarClient} />}
       {phone && (page === 'requests' || page === 'schedule') && <MobileNotices mobile={snapshot.mobile} disabled={disabled} onOpenLock={() => { void controller.run({ kind: 'lock-settings' }); }} onOpenNotifications={() => { void controller.run({ kind: 'notification-settings' }); }} />}
       {phone && page === 'requests' && <RequestPanel snapshot={snapshot} disabled={disabled} readDetails={readDetails}

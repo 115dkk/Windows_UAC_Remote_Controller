@@ -8,6 +8,13 @@ not a general remote desktop or arbitrary remote execution tool.
   Windows UAC action. The final privileged host owns the enrolled-key registry.
 - **Prompt**: the actual Windows-owned request on the relevant user's Secure
   Desktop. A title, PID, screenshot or process name alone is not prompt identity.
+- **Parked prompt**: a Prompt Windows left on the taskbar because the program
+  that asked was not in front. It is not on the Secure Desktop, never becomes a
+  Request and cannot be decided from a phone. Unless the PC owner chose to keep
+  it, the watch helper ends it as a denial once it has waited 120 seconds, and
+  the history records it as expired, not denied. See
+  [ADR0051](docs/adr/0051-a-parked-uac-prompt-is-reported-not-approved.md) and
+  [ADR0055](docs/adr/0055-an-expired-parked-prompt-is-denied.md).
 - **Request**: immutable information about one prompt, its PC/session identity,
   unpredictable challenge, content digest and bounded lifetime.
 - **Request lease**: one immutable signed binding within a live Prompt's Request

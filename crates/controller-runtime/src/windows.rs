@@ -15,8 +15,8 @@ use windows_service_host::{
 
 use crate::{
     ControlHint, ExternalAccess, ManagementDevice, ManagementObservation, ObservedServiceState,
-    PlatformAdapter, PlatformError, RelayMode, RelayState, RelayStatusView, ServiceAction,
-    ServiceCommandOutcome, ServiceObservation, ServiceState,
+    ParkedPromptHandling, PlatformAdapter, PlatformError, RelayMode, RelayState, RelayStatusView,
+    ServiceAction, ServiceCommandOutcome, ServiceObservation, ServiceState,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -240,6 +240,35 @@ impl PlatformAdapter for WindowsPlatformAdapter {
             .validated()
             .map_err(|_| PlatformError::ControlFailed)?;
         completed_mutation(ServiceControlIntent::SetExternalAccess(access))
+    }
+
+    fn query_parked_prompt_handling(&self) -> Result<ParkedPromptHandling, PlatformError> {
+        match windows_service_host::management_parked_prompts_query().map_err(management_error)? {
+            ManagementResponse::ParkedPromptStatus { handling } => Ok(match handling {
+                windows_service_host::ParkedPromptHandling::DenyAfterDeadline => {
+                    ParkedPromptHandling::DenyAfterDeadline
+                }
+                windows_service_host::ParkedPromptHandling::KeepWaiting => {
+                    ParkedPromptHandling::KeepWaiting
+                }
+            }),
+            _ => Err(PlatformError::StatusUnavailable),
+        }
+    }
+
+    fn set_parked_prompt_handling(
+        &self,
+        handling: ParkedPromptHandling,
+    ) -> Result<(), PlatformError> {
+        let handling = match handling {
+            ParkedPromptHandling::DenyAfterDeadline => {
+                windows_service_host::ParkedPromptHandling::DenyAfterDeadline
+            }
+            ParkedPromptHandling::KeepWaiting => {
+                windows_service_host::ParkedPromptHandling::KeepWaiting
+            }
+        };
+        completed_mutation(ServiceControlIntent::SetParkedPrompts(handling))
     }
 }
 
