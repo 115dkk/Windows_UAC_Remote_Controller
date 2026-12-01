@@ -511,6 +511,8 @@ impl WatchSession {
         cleanup_confirmed
     }
 
+    // Only the Windows service runtime changes the policy; tests drive it too.
+    #[cfg(any(windows, test))]
     pub(crate) fn set_parked_prompt_handling(
         &mut self,
         handling: crate::ParkedPromptHandling,
