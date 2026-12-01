@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AppSnapshot, ControllerBridge, ExternalAccessInput, NotificationPolicy, RequestDetailsView, ServiceAction } from './contracts';
+import type { AppSnapshot, ControllerBridge, ExternalAccessInput, NotificationPolicy, ParkedPromptHandling, RequestDetailsView, ServiceAction } from './contracts';
 import { isAuthoredCopy } from './i18n';
 import { ko } from './messages.ko';
 import { ageRequestPresentation, withoutRequestBodies } from './requestPresentation';
@@ -38,6 +38,7 @@ export type ClientCommand =
   | { readonly kind: 'remove'; readonly deviceId: string }
   | { readonly kind: 'relay'; readonly address: string }
   | { readonly kind: 'external-access'; readonly access: ExternalAccessInput }
+  | { readonly kind: 'parked-prompts'; readonly handling: ParkedPromptHandling }
   | { readonly kind: 'clear' }
   | { readonly kind: 'diagnostics-folder' }
   | { readonly kind: 'diagnostics-export' }
@@ -217,8 +218,8 @@ async function readSnapshot(response: Promise<AppSnapshot>, started: number): Pr
   return ageRequestPresentation(await waitForResponse(response), performance.now() - started);
 }
 
-/** The relay and external-access settings share one installed-helper owner. */
-function networkOwnerAvailable(snapshot: AppSnapshot): boolean {
+/** The relay, external-access and parked-prompt settings share one installed-helper owner. */
+export function networkOwnerAvailable(snapshot: AppSnapshot): boolean {
   return snapshot.platform === 'windows' && snapshot.service?.controlHint === 'available'
     && ((snapshot.service.installed === false && snapshot.service.state === null)
       || snapshot.service.state === 'stopped'
@@ -235,7 +236,7 @@ function exposedBySnapshot(snapshot: AppSnapshot, command: ClientCommand): boole
     case 'pair': return snapshot.canPair;
     case 'remove': return snapshot.dataAvailability.devices === 'available' && snapshot.canUnpair && snapshot.devices.some((device) => device.id === command.deviceId);
     case 'relay': return command.address.trim().length > 0 && networkOwnerAvailable(snapshot);
-    case 'external-access': return networkOwnerAvailable(snapshot);
+    case 'external-access': case 'parked-prompts': return networkOwnerAvailable(snapshot);
     case 'clear': return snapshot.dataAvailability.activity === 'available' && snapshot.canClearActivity;
     case 'diagnostics-folder': return snapshot.platform === 'windows';
     case 'diagnostics-export': case 'diagnostics-save': return snapshot.platform === 'android';
@@ -252,7 +253,7 @@ function exposedBySnapshot(snapshot: AppSnapshot, command: ClientCommand): boole
 }
 
 /** Commands that wait for a background read holding the native admission. */
-const QUEUED_OWNER_COMMANDS: ReadonlySet<ClientCommand['kind']> = new Set(['service', 'pair', 'remove', 'relay', 'external-access', 'clear', 'policy']);
+const QUEUED_OWNER_COMMANDS: ReadonlySet<ClientCommand['kind']> = new Set(['service', 'pair', 'remove', 'relay', 'external-access', 'parked-prompts', 'clear', 'policy']);
 
 function dispatch(bridge: ControllerBridge, command: Exclude<ClientCommand, { kind: 'lock-settings' | 'notification-settings' | 'scan_pairing' | 'diagnostics-folder' | 'diagnostics-export' | 'diagnostics-save' }>): Promise<AppSnapshot> {
   switch (command.kind) {
@@ -261,6 +262,9 @@ function dispatch(bridge: ControllerBridge, command: Exclude<ClientCommand, { ki
     case 'remove': return bridge.removeDevice(command.deviceId);
     case 'relay': return bridge.setRelay(command.address);
     case 'external-access': return bridge.setExternalAccess(command.access);
+    case 'parked-prompts': return bridge.setParkedPromptHandling
+      ? bridge.setParkedPromptHandling(command.handling)
+      : Promise.reject(new Error('parked-prompt setting unavailable'));
     case 'clear': return bridge.clearActivity();
     case 'decision': return bridge.decide(command.requestId, command.decision);
     case 'policy': return bridge.savePolicy(command.policy);
@@ -599,7 +603,7 @@ export function useController(bridge: ControllerBridge) {
       const latest = current.current;
       post({ ...latest, snapshot: latest.snapshot ? withoutRequestBodies(latest.snapshot) : null, refreshing: false, busy: null, stale: true,
         error: authoredIssue(failure) ?? generic(scannerOpened ? ko.loadFailure
-          : command.kind === 'policy' || command.kind === 'relay' || command.kind === 'external-access' ? ko.saveFailure : ko.actionFailure), notice: null });
+          : command.kind === 'policy' || command.kind === 'relay' || command.kind === 'external-access' || command.kind === 'parked-prompts' ? ko.saveFailure : ko.actionFailure), notice: null });
       return null;
     } finally {
       work.current.finishCommand(attempt);

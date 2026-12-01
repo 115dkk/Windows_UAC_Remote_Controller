@@ -45,6 +45,8 @@ export interface WatcherStatus {
   readonly refusal: WatcherRefusal | null;
 }
 export type ExternalAccessMode = 'automatic' | 'router_forward' | 'fixed';
+/** What the service does with a UAC prompt Windows parked on the taskbar (ADR 0055). */
+export type ParkedPromptHandling = 'deny-after-deadline' | 'keep-waiting';
 export type ExternalCandidateSource = 'pcp' | 'upnp' | 'stun' | 'fixed' | 'public_interface';
 export type ExternalAccessFailure = 'no_mapping_protocol' | 'private_external_address' | 'public_address_unavailable';
 export interface ExternalAccessView {
@@ -197,6 +199,9 @@ export interface ControllerBridge {
   removeDevice(deviceId: string): Promise<AppSnapshot>;
   setRelay(address: string): Promise<AppSnapshot>;
   setExternalAccess(input: ExternalAccessInput): Promise<AppSnapshot>;
+  /** Windows only. Rejects when the service cannot answer; there is no default. */
+  queryParkedPromptHandling?(): Promise<ParkedPromptHandling>;
+  setParkedPromptHandling?(handling: ParkedPromptHandling): Promise<AppSnapshot>;
   decide(requestId: string, decision: 'approve' | 'deny'): Promise<AppSnapshot>;
   requestDetails(requestId: string): Promise<RequestDetailsView>;
   watchRequests?(notify: () => void): Promise<() => Promise<void>>;
