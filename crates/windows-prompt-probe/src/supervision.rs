@@ -18,10 +18,14 @@ pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 pub const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 pub const MAX_WATCH_MESSAGE_BYTES: usize = PIPE_BUFFER_BYTES as usize;
 pub const MAX_PARKED_PROMPTS: u8 = 16;
+/// How long a prompt parked on the taskbar waits before the helper ends it as
+/// a denial under [`ParkedPolicy::DenyAfterDeadline`] (ADR 0055). Windows gives
+/// an unanswered secure-desktop prompt about as long before it closes it.
+pub const PARKED_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 const CHALLENGE_MAGIC: &[u8; 8] = b"WPRBC003";
 const REPORT_MAGIC: &[u8; 8] = b"WPRBR003";
-const HELPER_MESSAGE_MAGIC: &[u8; 8] = b"WPHM0002";
-const SERVICE_MESSAGE_MAGIC: &[u8; 8] = b"WPSM0001";
+const HELPER_MESSAGE_MAGIC: &[u8; 8] = b"WPHM0003";
+const SERVICE_MESSAGE_MAGIC: &[u8; 8] = b"WPSM0002";
 const WATCH_REPORT_CHALLENGE: [u8; 32] = [0x57; 32];
 const WATCH_HEADER_BYTES: usize = 16;
 const TARGET_BYTES: usize = 24;
@@ -124,6 +128,43 @@ pub enum HelperMessage {
     Parked {
         count: u8,
     },
+    /// `count` parked prompts (1..=MAX_PARKED_PROMPTS) were ended as a denial
+    /// at their deadline: the helper terminated their consent.exe with
+    /// ERROR_CANCELLED and saw the process exit. Sent before the census that
+    /// reports the lower `Parked` count.
+    ParkedExpired {
+        count: u8,
+    },
+    /// One attempt to end an expired parked prompt failed. That prompt is left
+    /// parked and is not attempted again by this helper run.
+    ParkedCloseFailed {
+        reason: ParkedCloseFailure,
+    },
+}
+
+/// The service's choice for prompts parked on the taskbar. A helper that has
+/// not received a `ServiceMessage::ParkedPolicy` behaves as `KeepWaiting`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedPolicy {
+    /// End the owning consent.exe as a denial once every parked window it owns
+    /// has been counted for at least [`PARKED_DEADLINE`].
+    DenyAfterDeadline,
+    /// Leave parked prompts until someone clicks them at the PC.
+    KeepWaiting,
+}
+
+/// Why ending an expired parked prompt failed, in the order the steps run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedCloseFailure {
+    /// The owning process could not be opened with terminate rights.
+    OpenFailed,
+    /// Image, session, architecture or creation time no longer matched on the
+    /// opened handle, or the process had already exited.
+    IdentityChanged,
+    /// TerminateProcess itself failed.
+    TerminateFailed,
+    /// The process was still running when the bounded exit wait ended.
+    StillRunning,
 }
 impl fmt::Debug for HelperMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -151,6 +192,14 @@ impl fmt::Debug for HelperMessage {
                 .debug_struct("Parked")
                 .field("count", count)
                 .finish(),
+            Self::ParkedExpired { count } => formatter
+                .debug_struct("ParkedExpired")
+                .field("count", count)
+                .finish(),
+            Self::ParkedCloseFailed { reason } => formatter
+                .debug_struct("ParkedCloseFailed")
+                .field("reason", reason)
+                .finish(),
         }
     }
 }
@@ -163,6 +212,10 @@ pub enum ServiceMessage {
         content_digest: [u8; 32],
     },
     Stop,
+    /// Sent after every helper start and whenever the owner changes the setting.
+    ParkedPolicy {
+        policy: ParkedPolicy,
+    },
 }
 impl fmt::Debug for ServiceMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -174,6 +227,10 @@ impl fmt::Debug for ServiceMessage {
                 .field("content_digest", &"[redacted]")
                 .finish(),
             Self::Stop => formatter.write_str("Stop"),
+            Self::ParkedPolicy { policy } => formatter
+                .debug_struct("ParkedPolicy")
+                .field("policy", policy)
+                .finish(),
         }
     }
 }
@@ -224,6 +281,17 @@ impl HelperMessage {
                 payload.push(*count);
                 5
             }
+            Self::ParkedExpired { count } => {
+                if *count == 0 || *count > MAX_PARKED_PROMPTS {
+                    return Err(ReportProtocolError);
+                }
+                payload.push(*count);
+                6
+            }
+            Self::ParkedCloseFailed { reason } => {
+                payload.push(parked_close_failure_tag(*reason));
+                7
+            }
         };
         frame(HELPER_MESSAGE_MAGIC, tag, &payload)
     }
@@ -262,6 +330,12 @@ impl HelperMessage {
             5 if payload.len() == 1 && payload[0] <= MAX_PARKED_PROMPTS => {
                 Ok(Self::Parked { count: payload[0] })
             }
+            6 if payload.len() == 1 && (1..=MAX_PARKED_PROMPTS).contains(&payload[0]) => {
+                Ok(Self::ParkedExpired { count: payload[0] })
+            }
+            7 if payload.len() == 1 => Ok(Self::ParkedCloseFailed {
+                reason: decode_parked_close_failure(payload[0])?,
+            }),
             _ => Err(ReportProtocolError),
         }
     }
@@ -285,6 +359,13 @@ impl ServiceMessage {
                 1
             }
             Self::Stop => 2,
+            Self::ParkedPolicy { policy } => {
+                payload.push(match policy {
+                    ParkedPolicy::DenyAfterDeadline => 1,
+                    ParkedPolicy::KeepWaiting => 2,
+                });
+                3
+            }
         };
         frame(SERVICE_MESSAGE_MAGIC, tag, &payload)
     }
@@ -306,6 +387,13 @@ impl ServiceMessage {
                 })
             }
             2 if payload.is_empty() => Ok(Self::Stop),
+            3 if payload.len() == 1 => Ok(Self::ParkedPolicy {
+                policy: match payload[0] {
+                    1 => ParkedPolicy::DenyAfterDeadline,
+                    2 => ParkedPolicy::KeepWaiting,
+                    _ => return Err(ReportProtocolError),
+                },
+            }),
             _ => Err(ReportProtocolError),
         }
     }
@@ -387,6 +475,23 @@ fn decode_gone_reason(value: u8) -> Result<GoneReason, ReportProtocolError> {
         3 => Ok(GoneReason::DesktopChanged),
         4 => Ok(GoneReason::Ambiguous),
         5 => Ok(GoneReason::VerificationFailed),
+        _ => Err(ReportProtocolError),
+    }
+}
+fn parked_close_failure_tag(reason: ParkedCloseFailure) -> u8 {
+    match reason {
+        ParkedCloseFailure::OpenFailed => 1,
+        ParkedCloseFailure::IdentityChanged => 2,
+        ParkedCloseFailure::TerminateFailed => 3,
+        ParkedCloseFailure::StillRunning => 4,
+    }
+}
+fn decode_parked_close_failure(value: u8) -> Result<ParkedCloseFailure, ReportProtocolError> {
+    match value {
+        1 => Ok(ParkedCloseFailure::OpenFailed),
+        2 => Ok(ParkedCloseFailure::IdentityChanged),
+        3 => Ok(ParkedCloseFailure::TerminateFailed),
+        4 => Ok(ParkedCloseFailure::StillRunning),
         _ => Err(ReportProtocolError),
     }
 }

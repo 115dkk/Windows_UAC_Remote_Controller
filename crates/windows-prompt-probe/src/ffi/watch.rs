@@ -17,8 +17,8 @@ use super::{
 use crate::{
     NativeOperation, ProbeCounts, ProbeFailure, ProbeReport,
     supervision::{
-        ApplyOutcome, HelperMessage, MAX_PARKED_PROMPTS, RefusalReason, ServiceMessage,
-        TargetIdentity,
+        ApplyOutcome, HelperMessage, MAX_PARKED_PROMPTS, ParkedPolicy, RefusalReason,
+        ServiceMessage, TargetIdentity,
     },
 };
 use std::{
@@ -61,11 +61,17 @@ pub(super) fn run(
     lab_note!("watch helper started: session={session} own_pid={own_pid}");
     let mut state = WatchState::new(Instant::now());
     let mut last_desktop = String::new();
+    // Until the service says otherwise, parked prompts are left alone.
+    let mut parked_policy = ParkedPolicy::KeepWaiting;
 
     while began.elapsed() < MAX_LIFETIME {
         recheck_peer()?;
         match channel.poll_read()? {
             WatchRead::Message(ServiceMessage::Stop) | WatchRead::Eof => break,
+            WatchRead::Message(ServiceMessage::ParkedPolicy { policy }) => {
+                lab_note!("parked policy: {policy:?}");
+                parked_policy = policy;
+            }
             WatchRead::Message(ServiceMessage::Apply {
                 target,
                 action,
