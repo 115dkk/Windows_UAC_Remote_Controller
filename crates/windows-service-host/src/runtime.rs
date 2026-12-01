@@ -682,7 +682,9 @@ fn run(
             .read_external_access()
             .map_err(|error| error.at_startup(EXTERNAL_ACCESS_STAGE))?,
     );
-    let parked_prompt_handling = ffi::read_parked_prompt_handling()?;
+    // An optional preference must not keep the service from starting: a value
+    // that cannot be read falls back to the default, as a missing one does.
+    let parked_prompt_handling = ffi::read_parked_prompt_handling().unwrap_or_default();
     // A previous in-process change notification cannot apply to this new service
     // lifetime; the just-read machine setting is authoritative at startup.
     let _ = take_parked_prompt_handling_change();
