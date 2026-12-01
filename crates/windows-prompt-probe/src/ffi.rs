@@ -2,7 +2,7 @@
 //! Sole Windows-only boundary. Raw handles/tokens never leave this module tree.
 use crate::{
     MAX_TOP_LEVEL_WINDOWS, NativeOperation, ProbeCounts, ProbeError, ProbeFailure, ProbeReport,
-    finish_with_cleanup, policy,
+    finish_with_cleanup, parked_expiry::ParkedWindow, policy, supervision::ParkedCloseFailure,
 };
 use std::{
     ffi::c_void,
@@ -12,7 +12,9 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            ERROR_CANCELLED, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Globalization::{CSTR_EQUAL, CompareStringOrdinal},
         System::{
             StationsAndDesktops::{
@@ -24,7 +26,8 @@ use windows::{
             Threading::{
                 GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
                 PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-                QueryFullProcessImageNameW, WaitForSingleObject,
+                PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+                WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::{
@@ -415,16 +418,17 @@ pub(super) fn parked_candidate_for(
     session: u32,
     expected_image: &[u16],
     cleanup: &CleanupLog,
-) -> Result<bool, ProbeError> {
+) -> Result<Option<ParkedWindow>, ProbeError> {
     // The caller has already matched the parked window's exact class. Unlike the
     // secure-dialog matcher below, this matcher must not impose dialog-specific
     // owner or extended-style rules that are absent from the parked-window contract.
     // SAFETY: read-only visibility query on an OS-enumerated top-level window.
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return Ok(false);
+        return Ok(None);
     }
     let (thread, pid) = window_owner(hwnd)?;
-    // SAFETY: only limited query/synchronize rights for an OS-enumerated PID.
+    // SAFETY: only limited query/synchronize rights for an OS-enumerated PID;
+    // this census does not request termination or write privileges.
     let raw = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -435,16 +439,17 @@ pub(super) fn parked_candidate_for(
     .map_err(|error| native_error(NativeOperation::OpenProcess, error))?;
     let process = OwnedHandle::acquired(raw, NativeOperation::CloseProcess, cleanup)?;
     if !image_matches(process.raw(), expected_image)? {
-        return Ok(false);
+        return Ok(None);
     }
     security::native64(process.raw())?;
     security::process_identity(process.raw(), pid, Some(session), cleanup)?;
     alive(process.raw())?;
+    let creation = process_creation(process.raw())?;
     let candidate = Candidate {
         hwnd,
         pid,
         thread,
-        creation: process_creation(process.raw())?,
+        creation,
         process,
     };
     candidate.recheck(session, expected_image, cleanup)?;
@@ -452,7 +457,66 @@ pub(super) fn parked_candidate_for(
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return Err(ProbeError::new(ProbeFailure::ObservationChanged));
     }
-    Ok(true)
+    let hwnd = u64::try_from(hwnd.0 as usize)
+        .ok()
+        .filter(|hwnd| *hwnd != 0)
+        .ok_or_else(|| malformed(NativeOperation::WindowOwner))?;
+    Ok(Some(ParkedWindow {
+        hwnd,
+        pid,
+        created: creation,
+    }))
+}
+
+/// Ends only a revalidated expired parked prompt. ADR 0055 grants termination
+/// rights only to this operation; ordinary candidate censuses remain read-only.
+pub(super) fn end_parked_prompt(
+    pid: u32,
+    created: u64,
+    session: u32,
+    expected_image: &[u16],
+    cleanup: &CleanupLog,
+) -> Result<(), ParkedCloseFailure> {
+    // SAFETY: fixed least-required query/synchronize/terminate rights for the
+    // bounded census PID, no inheritance. The acquired handle is owned below.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+            false,
+            pid,
+        )
+    }
+    .map_err(|_| ParkedCloseFailure::OpenFailed)?;
+    let process = OwnedHandle::acquired(raw, NativeOperation::CloseProcess, cleanup)
+        .map_err(|_| ParkedCloseFailure::OpenFailed)?;
+
+    let identity_matches = (|| -> Result<bool, ProbeError> {
+        if !image_matches(process.raw(), expected_image)? {
+            return Ok(false);
+        }
+        security::native64(process.raw())?;
+        security::process_identity(process.raw(), pid, Some(session), cleanup)?;
+        if process_creation(process.raw())? != created {
+            return Ok(false);
+        }
+        alive(process.raw())?;
+        Ok(true)
+    })();
+    if !matches!(identity_matches, Ok(true)) {
+        return Err(ParkedCloseFailure::IdentityChanged);
+    }
+
+    // SAFETY: this retained handle was opened with PROCESS_TERMINATE and its exact
+    // process identity was just revalidated. ERROR_CANCELLED is mandatory because
+    // consent.exe exit code 0 can mean approval; only the denial-equivalent code is used.
+    unsafe { TerminateProcess(process.raw(), ERROR_CANCELLED.0) }
+        .map_err(|_| ParkedCloseFailure::TerminateFailed)?;
+    // SAFETY: retained SYNCHRONIZE process handle; the bounded wait changes no state.
+    if unsafe { WaitForSingleObject(process.raw(), 2_000) } == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(ParkedCloseFailure::StillRunning)
+    }
 }
 
 pub(super) fn candidate_for(

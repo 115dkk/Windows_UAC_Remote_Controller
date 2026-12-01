@@ -1318,6 +1318,19 @@ mod tests {
             },
             HelperMessage::Heartbeat { sequence: 9 },
             HelperMessage::Parked { count: 2 },
+            HelperMessage::ParkedExpired { count: 2 },
+            HelperMessage::ParkedCloseFailed {
+                reason: ParkedCloseFailure::OpenFailed,
+            },
+            HelperMessage::ParkedCloseFailed {
+                reason: ParkedCloseFailure::IdentityChanged,
+            },
+            HelperMessage::ParkedCloseFailed {
+                reason: ParkedCloseFailure::TerminateFailed,
+            },
+            HelperMessage::ParkedCloseFailed {
+                reason: ParkedCloseFailure::StillRunning,
+            },
         ];
         for message in messages {
             assert!(message.fits_watch_frame());
@@ -1337,6 +1350,12 @@ mod tests {
                 content_digest: [4; 32],
             },
             ServiceMessage::Stop,
+            ServiceMessage::ParkedPolicy {
+                policy: ParkedPolicy::DenyAfterDeadline,
+            },
+            ServiceMessage::ParkedPolicy {
+                policy: ParkedPolicy::KeepWaiting,
+            },
         ];
         for message in service {
             assert_eq!(
@@ -1380,6 +1399,45 @@ mod tests {
         extended[12..16].copy_from_slice(&2u32.to_be_bytes());
         extended.push(0);
         assert!(HelperMessage::from_wire(&extended).is_err());
+    }
+
+    #[test]
+    fn parked_expiry_codecs_reject_invalid_counts_reasons_policies_and_lengths() {
+        for count in [0, MAX_PARKED_PROMPTS + 1] {
+            assert!(HelperMessage::ParkedExpired { count }.to_wire().is_err());
+            let mut wire = HelperMessage::ParkedExpired { count: 1 }.to_wire().unwrap();
+            wire[WATCH_HEADER_BYTES] = count;
+            assert!(HelperMessage::from_wire(&wire).is_err());
+        }
+
+        for reason in [0, 5] {
+            let mut wire = HelperMessage::ParkedCloseFailed {
+                reason: ParkedCloseFailure::OpenFailed,
+            }
+            .to_wire()
+            .unwrap();
+            wire[WATCH_HEADER_BYTES] = reason;
+            assert!(HelperMessage::from_wire(&wire).is_err());
+        }
+
+        for policy in [0, 3] {
+            let mut wire = ServiceMessage::ParkedPolicy {
+                policy: ParkedPolicy::KeepWaiting,
+            }
+            .to_wire()
+            .unwrap();
+            wire[WATCH_HEADER_BYTES] = policy;
+            assert!(ServiceMessage::from_wire(&wire).is_err());
+        }
+
+        for payload in [&[][..], &[1, 0][..]] {
+            let expired = frame(HELPER_MESSAGE_MAGIC, 6, payload).unwrap();
+            assert!(HelperMessage::from_wire(&expired).is_err());
+            let failed = frame(HELPER_MESSAGE_MAGIC, 7, payload).unwrap();
+            assert!(HelperMessage::from_wire(&failed).is_err());
+            let policy = frame(SERVICE_MESSAGE_MAGIC, 3, payload).unwrap();
+            assert!(ServiceMessage::from_wire(&policy).is_err());
+        }
     }
 
     #[test]

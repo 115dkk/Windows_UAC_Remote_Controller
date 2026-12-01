@@ -5,7 +5,9 @@
 use crate::{
     ProbeFailure, ProbeReport,
     settle::{SettleGate, Settled},
-    supervision::{ApplyOutcome, GoneReason, HelperMessage, RefusalReason, TargetIdentity},
+    supervision::{
+        ApplyOutcome, GoneReason, HelperMessage, ParkedCloseFailure, RefusalReason, TargetIdentity,
+    },
 };
 use std::time::{Duration, Instant};
 
@@ -115,6 +117,12 @@ pub(super) enum Observation {
     Parked {
         attempted_at: Instant,
         count: Option<u8>,
+    },
+    ParkedExpired {
+        count: u8,
+    },
+    ParkedCloseFailed {
+        reason: ParkedCloseFailure,
     },
     Applied {
         target: TargetIdentity,
@@ -281,6 +289,12 @@ impl WatchState {
                     messages.push(HelperMessage::Parked { count });
                     self.last_parked = count;
                 }
+            }
+            Observation::ParkedExpired { count } => {
+                messages.push(HelperMessage::ParkedExpired { count });
+            }
+            Observation::ParkedCloseFailed { reason } => {
+                messages.push(HelperMessage::ParkedCloseFailed { reason });
             }
             Observation::Applied { target, outcome } => {
                 messages.push(HelperMessage::Applied { target, outcome });
@@ -870,6 +884,41 @@ mod tests {
             },
         );
         assert_eq!(messages, [HelperMessage::Parked { count: 0 }]);
+    }
+
+    #[test]
+    fn parked_expiry_observations_publish_directly_without_changing_tracked_state() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        let (state, messages) = step(
+            published(start),
+            now,
+            Observation::ParkedExpired { count: 2 },
+        );
+        assert_eq!(messages, [HelperMessage::ParkedExpired { count: 2 }]);
+        assert_eq!(
+            state.tracked().map(|tracked| tracked.identity),
+            Some(target(1))
+        );
+
+        let (state, messages) = step(
+            state,
+            now,
+            Observation::ParkedCloseFailed {
+                reason: ParkedCloseFailure::IdentityChanged,
+            },
+        );
+        assert_eq!(
+            messages,
+            [HelperMessage::ParkedCloseFailed {
+                reason: ParkedCloseFailure::IdentityChanged,
+            }]
+        );
+        assert_eq!(
+            state.tracked().map(|tracked| tracked.identity),
+            Some(target(1))
+        );
+        assert!(!state.cycle_plan(now).heartbeat_due);
     }
 
     #[test]

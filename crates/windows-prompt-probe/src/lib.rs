@@ -20,6 +20,7 @@ pub use content::{
     PromptContentObservation, PromptLabel, prompt_text_from_utf16,
 };
 pub mod pairing_inspection;
+mod parked_expiry;
 pub mod supervision;
 
 pub fn run_pairing_inspector(
