@@ -5,7 +5,11 @@
 # process so the prompt parks, and tries one way of waking it per fresh prompt: none (control), the runner's
 # administrator, and SYSTEM in the interactive session (the watch helper's identity) through PsExec. A way works when
 # the input desktop leaves Default and the service journals the request as observed. The last round leaves a parked
-# prompt alone to see the service end it after the deadline (ADR 0055). No input is ever synthesized.
+# prompt alone to see the service end it after the deadline (ADR 0055).
+# Run 47226945790 never parked a prompt: nobody had touched the runner for longer than the foreground lock timeout, so
+# any process could take the foreground and Windows showed every prompt at once. A person using a PC keeps that lock
+# held. So this script lengthens the timeout and presses F15, a key nothing uses, into its own foreground window
+# before every request. No input ever reaches consent.exe or the taskbar.
 param(
     [Parameter(Mandatory)][string]$JournalPath,
     [Parameter(Mandatory)][string]$RequestScript,
@@ -29,6 +33,27 @@ public static class UacLabPark {
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder info, int length, out int needed);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr handle);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfo(uint action, uint param, ref uint value, uint winIni);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SystemParametersInfo(uint action, uint param, IntPtr value, uint winIni);
+    [StructLayout(LayoutKind.Sequential)] struct LastInputInfo { public uint Size; public uint Time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInputInfo info);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    public static uint ForegroundLockTimeout() {
+        uint value = 0;
+        return SystemParametersInfo(0x2000, 0, ref value, 0) ? value : uint.MaxValue;
+    }
+    public static string SetForegroundLockTimeout(uint milliseconds) {
+        return SystemParametersInfo(0x2001, 0, (IntPtr)milliseconds, 0) ? "ok" : "failed:" + Marshal.GetLastWin32Error();
+    }
+    public static uint IdleMilliseconds() {
+        var info = new LastInputInfo { Size = (uint)Marshal.SizeOf(typeof(LastInputInfo)) };
+        if (!GetLastInputInfo(ref info)) return uint.MaxValue;
+        return unchecked((uint)Environment.TickCount - info.Time);
+    }
+    public static void PressUnusedKey() {
+        keybd_event(0x7E, 0, 0, UIntPtr.Zero);
+        keybd_event(0x7E, 0, 2, UIntPtr.Zero);
+    }
     public static int Parked() {
         int count = 0;
         EnumWindows((window, parameter) => {
@@ -79,9 +104,12 @@ try {
 } catch {
     $psexecNote = "download failed: $($_.Exception.Message)"
 }
-$header = 'runner identity={0} session={1} foreground_at_start={2} input_desktop_at_start={3} parked_at_start={4} psexec={5}' -f `
+$lockBefore = [UacLabPark]::ForegroundLockTimeout()
+$idleAtStart = [UacLabPark]::IdleMilliseconds()
+$lockSet = [UacLabPark]::SetForegroundLockTimeout(3600000)
+$header = 'runner identity={0} session={1} foreground_at_start={2} input_desktop_at_start={3} parked_at_start={4} psexec={5} idle_ms_at_start={6} lock_timeout_ms={7} set_lock_timeout={8} lock_timeout_ms_after={9}' -f `
     [Security.Principal.WindowsIdentity]::GetCurrent().Name, $session, [UacLabPark]::Owner([UacLabPark]::GetForegroundWindow()), `
-    [UacLabPark]::InputDesktop(), [UacLabPark]::Parked(), $psexecNote
+    [UacLabPark]::InputDesktop(), [UacLabPark]::Parked(), $psexecNote, $idleAtStart, $lockBefore, $lockSet, [UacLabPark]::ForegroundLockTimeout()
 Write-Output $header
 
 function Read-JournalStates([long]$sinceUnixMs) {
@@ -100,7 +128,9 @@ function Start-ForegroundWindow {
         Start-Sleep -Milliseconds 250
     }
     if ($process.MainWindowHandle -ne [IntPtr]::Zero) { [void][UacLabPark]::SetForegroundWindow($process.MainWindowHandle) }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 300
+    [UacLabPark]::PressUnusedKey()
+    Start-Sleep -Milliseconds 300
     $process
 }
 
@@ -111,6 +141,9 @@ function Invoke-Round([string]$Way, [int]$WatchSeconds = 8) {
     $round.foreground_before_request = [UacLabPark]::Owner([UacLabPark]::GetForegroundWindow())
     $log = Join-Path $WorkDir ('uac-lab-wake-{0}.log' -f $Way)
     Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
+    [UacLabPark]::PressUnusedKey()
+    Start-Sleep -Milliseconds 200
+    $round.idle_ms_before_request = [UacLabPark]::IdleMilliseconds()
     try {
         Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $RequestScript, '-log', $log -Credential $Credential -WorkingDirectory $WorkDir | Out-Null
     } catch {
@@ -175,8 +208,9 @@ function Invoke-Round([string]$Way, [int]$WatchSeconds = 8) {
     if ($form) { Stop-Process -Id $form.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 2
     $result = [pscustomobject]$round
-    Write-Output ('round {0}: parked={1} desktop_after_request={2} desktop_after_wake={3} observed={4} journal=[{5}] calls={6} request={7}' -f `
-            $result.way, $result.parked, $result.desktop_after_request, $result.desktop_after_wake, $result.observed, $result.journal, $result.calls, $result.request)
+    Write-Output ('round {0}: parked={1} foreground={2} idle_ms={3} desktop_after_request={4} desktop_after_wake={5} observed={6} journal=[{7}] calls={8} request={9}' -f `
+            $result.way, $result.parked, $result.foreground_before_request, $result.idle_ms_before_request, $result.desktop_after_request, `
+            $result.desktop_after_wake, $result.observed, $result.journal, $result.calls, $result.request)
     $result
 }
 
