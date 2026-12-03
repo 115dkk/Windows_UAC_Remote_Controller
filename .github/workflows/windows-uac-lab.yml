@@ -418,6 +418,15 @@ jobs:
           $cancelVerdict | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           # Leave no prompt behind for later steps.
           Get-Process -Name consent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          # Manual runs only: can a prompt parked on the taskbar be woken without a person? It records, never fails.
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            try {
+              & "$env:GITHUB_WORKSPACE/tools/windows-uac-wake-experiment.ps1" -JournalPath $journal -RequestScript $requestScript -Credential $labCredential -WorkDir $publicDir -Evidence $env:LAB_EVIDENCE
+            } catch {
+              Write-Output "wake experiment stopped: $($_.Exception.Message)"
+            }
+            Get-Process -Name consent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
           exit 0
       - name: Collect service data, journal and diagnostics (read-only copies)
         if: ${{ always() }}
