@@ -50,6 +50,8 @@ public static class UacLabPark {
         if (!GetLastInputInfo(ref info)) return uint.MaxValue;
         return unchecked((uint)Environment.TickCount - info.Time);
     }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string className, string title);
+    public static bool HasTaskbar() { return FindWindow("Shell_TrayWnd", null) != IntPtr.Zero; }
     public static void PressUnusedKey() {
         keybd_event(0x7E, 0, 0, UIntPtr.Zero);
         keybd_event(0x7E, 0, 2, UIntPtr.Zero);
@@ -104,6 +106,19 @@ try {
 } catch {
     $psexecNote = "download failed: $($_.Exception.Message)"
 }
+# A parked prompt is a flashing taskbar button. Runs 47226945790, 47229904225 and 47232785747 never parked one, and
+# nothing recorded whether this session has a taskbar at all. Start the shell when it has none.
+$explorerAtStart = @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }).Count
+$taskbarAtStart = [UacLabPark]::HasTaskbar()
+$taskbarNote = 'present'
+if (-not $taskbarAtStart) {
+    Start-Process -FilePath (Join-Path $env:windir 'explorer.exe') | Out-Null
+    for ($i = 0; $i -lt 60 -and -not [UacLabPark]::HasTaskbar(); $i++) { Start-Sleep -Milliseconds 500 }
+    $taskbarNote = if ([UacLabPark]::HasTaskbar()) { 'started explorer' } else { 'still none after starting explorer' }
+    Start-Sleep -Seconds 3
+}
+$taskbarLine = 'taskbar: explorer_processes_at_start={0} taskbar_at_start={1} now={2} ({3})' -f $explorerAtStart, $taskbarAtStart, [UacLabPark]::HasTaskbar(), $taskbarNote
+Write-Output $taskbarLine
 $lockBefore = [UacLabPark]::ForegroundLockTimeout()
 $idleAtStart = [UacLabPark]::IdleMilliseconds()
 $lockSet = [UacLabPark]::SetForegroundLockTimeout(3600000)
@@ -243,4 +258,4 @@ foreach ($identity in @(@{ label = 'admin'; credential = $adminCredential }, @{ 
     # ADR 0055: the service ends a prompt that stayed parked for 120 s as a denial. Watch it do so.
     Add-Round @(Invoke-Round 'deadline' $identity.credential $identity.label 135)
 }
-[ordered]@{ header = $header; rounds = $rounds } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'wake-experiment.json') -Encoding utf8
+[ordered]@{ header = $header; taskbar = $taskbarLine; rounds = $rounds } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'wake-experiment.json') -Encoding utf8
