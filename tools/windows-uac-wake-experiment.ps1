@@ -134,23 +134,24 @@ function Start-ForegroundWindow {
     $process
 }
 
-function Invoke-Round([string]$Way, [int]$WatchSeconds = 8) {
-    $round = [ordered]@{ way = $Way }
+function Invoke-Round([string]$Way, [pscredential]$As, [string]$Label, [int]$WatchSeconds = 8) {
+    $round = [ordered]@{ who = $Label; way = $Way }
     $startedUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $form = Start-ForegroundWindow
     $round.foreground_before_request = [UacLabPark]::Owner([UacLabPark]::GetForegroundWindow())
-    $log = Join-Path $WorkDir ('uac-lab-wake-{0}.log' -f $Way)
+    $log = Join-Path $WorkDir ('uac-lab-wake-{0}-{1}.log' -f $Label, $Way)
     Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
     [UacLabPark]::PressUnusedKey()
     Start-Sleep -Milliseconds 200
     $round.idle_ms_before_request = [UacLabPark]::IdleMilliseconds()
     try {
-        Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $RequestScript, '-log', $log -Credential $Credential -WorkingDirectory $WorkDir | Out-Null
+        Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $RequestScript, '-log', $log -Credential $As -WorkingDirectory $WorkDir | Out-Null
     } catch {
         $round.request_start = "failed: $($_.Exception.Message)"
     }
+    # A first logon of a new account builds its profile before the script runs.
     $consent = $null
-    for ($i = 0; $i -lt 40 -and -not $consent; $i++) {
+    for ($i = 0; $i -lt 120 -and -not $consent; $i++) {
         Start-Sleep -Milliseconds 500
         $consent = Get-Process -Name consent -ErrorAction SilentlyContinue
     }
@@ -208,20 +209,38 @@ function Invoke-Round([string]$Way, [int]$WatchSeconds = 8) {
     if ($form) { Stop-Process -Id $form.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 2
     $result = [pscustomobject]$round
-    Write-Output ('round {0}: parked={1} foreground={2} idle_ms={3} desktop_after_request={4} desktop_after_wake={5} observed={6} journal=[{7}] calls={8} request={9}' -f `
-            $result.way, $result.parked, $result.foreground_before_request, $result.idle_ms_before_request, $result.desktop_after_request, `
+    Write-Output ('round {0}/{1}: consent={2} parked={3} foreground={4} idle_ms={5} desktop_after_request={6} desktop_after_wake={7} observed={8} journal=[{9}] calls={10} request={11}' -f `
+            $result.who, $result.way, $result.consent, $result.parked, $result.foreground_before_request, $result.idle_ms_before_request, $result.desktop_after_request, `
             $result.desktop_after_wake, $result.observed, $result.journal, $result.calls, $result.request)
     $result
 }
 
+# Run 47229904225 held the foreground lock (timeout at its maximum, last input 0.2 s before each request) and still
+# never parked a prompt. The lab's standard user gets a credential prompt; the PCs where prompts parked had an
+# administrator get a Yes/No consent prompt from a filtered token. A second, disposable administrator account started
+# through Secondary Logon has such a filtered token (runneradmin itself has none, see the probe step).
+$adminUser = 'uaclabadmin'
+$adminPassword = -join ((1..20) | ForEach-Object { [char](Get-Random -InputObject ([int[]](48..57) + [int[]](65..90) + [int[]](97..122))) }) + 'aZ9!'
+net.exe user $adminUser $adminPassword /add /y | Out-Null
+net.exe localgroup Administrators $adminUser /add | Out-Null
+$adminCredential = New-Object System.Management.Automation.PSCredential($adminUser, (ConvertTo-SecureString $adminPassword -AsPlainText -Force))
+
 $rounds = New-Object System.Collections.Generic.List[object]
-foreach ($way in @('none', 'runner-foreground', 'system-restore', 'system-syscommand', 'system-foreground', 'system-attach', 'system-switch')) {
-    $output = @(Invoke-Round $way)
+function Add-Round($output) {
     $output | Where-Object { $_ -is [string] } | ForEach-Object { Write-Output $_ }
     $output | Where-Object { $_ -isnot [string] } | ForEach-Object { $rounds.Add($_) }
 }
-# ADR 0055: the service ends a prompt that stayed parked for 120 s as a denial. Watch it do so.
-$output = @(Invoke-Round 'deadline' 135)
-$output | Where-Object { $_ -is [string] } | ForEach-Object { Write-Output $_ }
-$output | Where-Object { $_ -isnot [string] } | ForEach-Object { $rounds.Add($_) }
+foreach ($identity in @(@{ label = 'admin'; credential = $adminCredential }, @{ label = 'standard'; credential = $Credential })) {
+    $control = @(Invoke-Round 'none' $identity.credential $identity.label)
+    Add-Round $control
+    if (-not ($control | Where-Object { $_ -isnot [string] } | Select-Object -First 1).parked) {
+        Write-Output ('{0}: the control prompt did not park, so the wake rounds are skipped for this account' -f $identity.label)
+        continue
+    }
+    foreach ($way in @('runner-foreground', 'system-restore', 'system-syscommand', 'system-foreground', 'system-attach', 'system-switch')) {
+        Add-Round @(Invoke-Round $way $identity.credential $identity.label)
+    }
+    # ADR 0055: the service ends a prompt that stayed parked for 120 s as a denial. Watch it do so.
+    Add-Round @(Invoke-Round 'deadline' $identity.credential $identity.label 135)
+}
 [ordered]@{ header = $header; rounds = $rounds } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'wake-experiment.json') -Encoding utf8
