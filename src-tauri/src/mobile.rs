@@ -664,10 +664,10 @@ impl snapshot::OwnerPort for NativeOwnerPort<'_> {
 mod tests {
     #[test]
     fn ipc_diagnostics_do_not_log_keys_payloads_or_responses() {
-        let webview = include_str!("../../vendor/tauri-2.11.5/src/webview/mod.rs");
+        let webview = include_str!("../../vendor/tauri-2.13.0/src/webview/mod.rs");
         assert!(!webview.contains("__TAURI_INVOKE_KEY__ expected"));
         assert!(webview.contains("IPC invoke key rejected"));
-        let ipc = include_str!("../../vendor/tauri-2.11.5/src/ipc/protocol.rs");
+        let ipc = include_str!("../../vendor/tauri-2.13.0/src/ipc/protocol.rs");
         for forbidden in [
             "request = request.body()",
             "response = format!",
@@ -835,7 +835,7 @@ mod tests {
             "Rust.handleRequest(view,view.id,request,view.isDocumentStartScriptEnabled)"
         ));
         let protocol = compact(include_str!(
-            "../../vendor/tauri-2.11.5/src/ipc/protocol.rs"
+            "../../vendor/tauri-2.13.0/src/ipc/protocol.rs"
         ));
         assert_eq!(
             protocol
@@ -844,7 +844,7 @@ mod tests {
             2
         );
         let origin = compact(include_str!(
-            "../../vendor/tauri-2.11.5/src/ipc/android_origin.rs"
+            "../../vendor/tauri-2.13.0/src/ipc/android_origin.rs"
         ));
         assert!(origin.contains("command.message.android_origin.as_ref()"));
         assert!(!origin.contains("DeserializeforAndroidInvokeOrigin"));

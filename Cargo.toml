@@ -78,6 +78,6 @@ tauri-codegen = { path = "vendor/tauri-codegen" }
 wry = { path = "vendor/wry" }
 # Exact existing-Activity attachment and physical-view IPC ownership on Android.
 # The pinned upstream sources and patch scope are recorded alongside these crates.
-tao = { path = "vendor/tao-0.35.3" }
-tauri-runtime-wry = { path = "vendor/tauri-runtime-wry-2.11.4" }
-tauri = { path = "vendor/tauri-2.11.5" }
+tao = { path = "vendor/tao-0.38.0" }
+tauri-runtime-wry = { path = "vendor/tauri-runtime-wry-2.13.0" }
+tauri = { path = "vendor/tauri-2.13.0" }

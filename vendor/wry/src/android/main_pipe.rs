@@ -5,36 +5,34 @@
 use crate::{Error, InitializationScript, RGBA};
 use crossbeam_channel::*;
 use jni::{
+  JNIEnv,
   errors::Result as JniResult,
   objects::{GlobalRef, JMap, JObject, JString},
-  JNIEnv,
 };
-use once_cell::sync::{Lazy, OnceCell};
 use std::{
   collections::{BTreeMap, VecDeque},
   os::unix::prelude::*,
   sync::{
+    Arc, Condvar, LazyLock, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
-    Arc, Condvar, Mutex,
   },
   thread::ThreadId,
 };
 
 use super::{
-  find_class,
+  AndroidActivityOrigin, AndroidWebviewOrigin, EVAL_CALLBACKS, EvalCallback, PendingEval, find_class,
   handlers::{self, HandlerRegistration},
   origin::WeakActivityOrigin,
-  AndroidActivityOrigin, AndroidWebviewOrigin, EvalCallback, PendingEval, EVAL_CALLBACKS, PACKAGE,
 };
 
 pub type ActivityId = i32;
 
 type Envelope = (ActivityId, Option<AndroidActivityOrigin>, WebViewMessage);
 const QUEUE_CAPACITY: usize = 8;
-static QUEUE: Lazy<Mutex<VecDeque<Envelope>>> =
-  Lazy::new(|| Mutex::new(VecDeque::with_capacity(QUEUE_CAPACITY)));
+static QUEUE: LazyLock<Mutex<VecDeque<Envelope>>> =
+  LazyLock::new(|| Mutex::new(VecDeque::with_capacity(QUEUE_CAPACITY)));
 static QUEUE_CLOSED: AtomicBool = AtomicBool::new(false);
-pub static MAIN_PIPE: Lazy<[OwnedFd; 2]> = Lazy::new(|| {
+pub static MAIN_PIPE: LazyLock<[OwnedFd; 2]> = LazyLock::new(|| {
   let mut pipe: [RawFd; 2] = [-1; 2];
   // Neither full-capacity admission nor this wake waits for the UI consumer.
   // Only the short, callback-free queue metadata critical section is serialized.
@@ -43,14 +41,14 @@ pub static MAIN_PIPE: Lazy<[OwnedFd; 2]> = Lazy::new(|| {
   assert_eq!(result, 0, "Wry main pipe initialization failed");
   unsafe { pipe.map(|fd| OwnedFd::from_raw_fd(fd)) }
 });
-static MAIN_THREAD: OnceCell<ThreadId> = OnceCell::new();
+static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
 enum Bootstrap {
   Waiting,
   Registered(WeakActivityOrigin),
   Failed,
 }
-static BOOTSTRAP: Lazy<(Mutex<Bootstrap>, Condvar)> =
-  Lazy::new(|| (Mutex::new(Bootstrap::Waiting), Condvar::new()));
+static BOOTSTRAP: LazyLock<(Mutex<Bootstrap>, Condvar)> =
+  LazyLock::new(|| (Mutex::new(Bootstrap::Waiting), Condvar::new()));
 
 pub(crate) fn initialize_main_thread() -> bool {
   MAIN_THREAD.set(std::thread::current().id()).is_ok()
@@ -102,27 +100,21 @@ pub struct ActivityProxy {
   pub view_origin: Option<AndroidWebviewOrigin>,
   pub activity: GlobalRef,
   pub webview: Option<GlobalRef>,
-  pub webchrome_client: GlobalRef,
 }
 
 impl ActivityProxy {
-  pub fn new(
-    activity: GlobalRef,
-    webchrome_client: GlobalRef,
-    origin: AndroidActivityOrigin,
-  ) -> Self {
+  pub fn new(activity: GlobalRef, origin: AndroidActivityOrigin) -> Self {
     Self {
       origin,
       view_origin: None,
       activity,
       webview: None,
-      webchrome_client,
     }
   }
 }
 
-static ACTIVITY_PROXY: once_cell::sync::Lazy<Mutex<BTreeMap<ActivityId, ActivityProxy>>> =
-  Lazy::new(|| Mutex::new(BTreeMap::new()));
+static ACTIVITY_PROXY: LazyLock<Mutex<BTreeMap<ActivityId, ActivityProxy>>> =
+  LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 pub fn activity_proxy(id: ActivityId) -> Option<ActivityProxy> {
   ACTIVITY_PROXY.lock().unwrap().get(&id).cloned()
@@ -159,7 +151,6 @@ pub(crate) fn remove_activity_proxy(origin: &AndroidActivityOrigin) {
 pub fn register_activity_proxy(
   id: ActivityId,
   activity: GlobalRef,
-  webchrome_client: GlobalRef,
   origin: AndroidActivityOrigin,
 ) -> bool {
   let mut activity_proxy = ACTIVITY_PROXY.lock().unwrap();
@@ -174,7 +165,7 @@ pub fn register_activity_proxy(
       view.retire();
     }
   }
-  activity_proxy.insert(id, ActivityProxy::new(activity, webchrome_client, origin));
+  activity_proxy.insert(id, ActivityProxy::new(activity, origin));
   drop(activity_proxy);
   if let Some(previous) = previous {
     super::cancel_evals_for_activity(&previous.origin);
@@ -436,423 +427,445 @@ impl<'a> MainPipe<'a> {
           return Ok(());
         }
       }
-      match message {
-        WebViewMessage::CreateWebView(attrs) => {
-          let mut registered = RegistrationCreation(attrs.registration.clone(), false);
-          if !handlers::current(&attrs.registration) {
-            return Ok(());
-          }
-          let Some((activity, web_chrome_client)) =
-            activity_proxy_for_origin(&attrs.activity_origin).map(|proxy| {
-              (
-                attrs.activity_origin.activity_reference(),
-                proxy.webchrome_client.clone(),
-              )
-            })
-          else {
-            #[cfg(debug_assertions)]
-            eprintln!("no activity found for activity id: {}", activity_id);
-            return Ok(());
-          };
-          if !attrs.activity_origin.live_on_main(&mut self.env)? {
-            return Ok(());
-          }
-          let activity_origin = attrs.activity_origin.clone();
-          let registration = attrs.registration.clone();
-          let CreateWebViewAttributes {
-            url,
-            html,
-            #[cfg(any(debug_assertions, feature = "devtools"))]
-            devtools,
-            transparent,
-            background_color,
-            headers,
-            on_webview_created,
-            autoplay,
-            user_agent,
-            initialization_scripts,
-            id,
-            javascript_disabled,
-            ..
-          } = attrs;
+      let package = super::PACKAGE.get().unwrap();
+      self.handle_message(package, activity_id, message)?;
+    }
+    Ok(())
+  }
 
-          let string_class = self.env.find_class("java/lang/String")?;
-          let initialization_scripts_array = self.env.new_object_array(
-            initialization_scripts.len() as i32,
-            string_class,
-            self.env.new_string("")?,
+  fn handle_message(
+    &mut self,
+    package: &str,
+    activity_id: ActivityId,
+    message: WebViewMessage,
+  ) -> JniResult<()> {
+    match message {
+      WebViewMessage::CreateWebView(attrs) => {
+        let mut registered = RegistrationCreation(attrs.registration.clone(), false);
+        if !handlers::current(&attrs.registration) {
+          return Ok(());
+        }
+        let Some(activity) = activity_proxy_for_origin(&attrs.activity_origin)
+          .map(|proxy| proxy.origin.activity_reference())
+        else {
+          #[cfg(debug_assertions)]
+          eprintln!("no activity found for activity id: {}", activity_id);
+          return Ok(());
+        };
+        if !attrs.activity_origin.live_on_main(&mut self.env)? {
+          return Ok(());
+        }
+        let activity_origin = attrs.activity_origin.clone();
+        let registration = attrs.registration.clone();
+        let CreateWebViewAttributes {
+          url,
+          html,
+          #[cfg(any(debug_assertions, feature = "devtools"))]
+          devtools,
+          transparent,
+          background_color,
+          headers,
+          on_webview_created,
+          autoplay,
+          user_agent,
+          initialization_scripts,
+          id,
+          javascript_disabled,
+          ..
+        } = attrs;
+
+        let string_class = self.env.find_class("java/lang/String")?;
+        let initialization_scripts_array = self.env.new_object_array(
+          initialization_scripts.len() as i32,
+          string_class,
+          self.env.new_string("")?,
+        )?;
+        for (i, init_script) in initialization_scripts.into_iter().enumerate() {
+          self.env.set_object_array_element(
+            &initialization_scripts_array,
+            i as i32,
+            self.env.new_string(init_script.script)?,
           )?;
-          for (i, init_script) in initialization_scripts.into_iter().enumerate() {
-            self.env.set_object_array_element(
-              &initialization_scripts_array,
-              i as i32,
-              self.env.new_string(init_script.script)?,
-            )?;
-          }
-          let logical_id = id.clone();
-          let id = self.env.new_string(id)?;
-          // Create webview
-          let rust_webview_class = find_class(
-            &mut self.env,
-            &activity,
-            format!("{}/RustWebView", PACKAGE.get().unwrap()),
-          )?;
-          let webview = self.env.new_object(
-            &rust_webview_class,
-            "(Landroid/content/Context;[Ljava/lang/String;Ljava/lang/String;)V",
-            &[
-              (&activity).into(),
-              (&initialization_scripts_array).into(),
-              (&id).into(),
-            ],
-          )?;
-          let Ok(view_origin) = AndroidWebviewOrigin::new(
-            &mut self.env,
-            activity_origin,
-            registration,
+        }
+        let logical_id = id.clone();
+        let id = self.env.new_string(id)?;
+        // Create webview
+        let rust_webview_class =
+          find_class(&mut self.env, &activity, format!("{package}/RustWebView"))?;
+        let webview = self.env.new_object(
+          &rust_webview_class,
+          "(Landroid/content/Context;[Ljava/lang/String;Ljava/lang/String;)V",
+          &[
+            (&activity).into(),
+            (&initialization_scripts_array).into(),
+            (&id).into(),
+          ],
+        )?;
+        let Ok(view_origin) = AndroidWebviewOrigin::new(
+          &mut self.env,
+          activity_origin,
+          registration,
+          &webview,
+          logical_id,
+        ) else {
+          return Ok(());
+        };
+        let mut creation = ViewCreation(view_origin, false);
+        if !register_view(&creation.0) {
+          return Ok(());
+        }
+        // get settings
+        let web_settings = self
+          .env
+          .call_method(
             &webview,
-            logical_id,
-          ) else {
-            return Ok(());
-          };
-          let mut creation = ViewCreation(view_origin, false);
-          if !register_view(&creation.0) {
-            return Ok(());
-          }
-          // get settings
-          let web_settings = self
-            .env
-            .call_method(
-              &webview,
-              "getSettings",
-              "()Landroid/webkit/WebSettings;",
-              &[],
-            )?
-            .l()?;
-          // set media autoplay
+            "getSettings",
+            "()Landroid/webkit/WebSettings;",
+            &[],
+          )?
+          .l()?;
+        // set media autoplay
+        self.env.call_method(
+          &web_settings,
+          "setMediaPlaybackRequiresUserGesture",
+          "(Z)V",
+          &[(!autoplay).into()],
+        )?;
+        // set user-agent
+        if let Some(user_agent) = user_agent {
+          let user_agent = self.env.new_string(user_agent)?;
           self.env.call_method(
             &web_settings,
-            "setMediaPlaybackRequiresUserGesture",
+            "setUserAgentString",
+            "(Ljava/lang/String;)V",
+            &[(&user_agent).into()],
+          )?;
+        }
+
+        // disable javascript
+        if javascript_disabled {
+          self.env.call_method(
+            &web_settings,
+            "setJavaScriptEnabled",
             "(Z)V",
-            &[(!autoplay).into()],
+            &[false.into()],
           )?;
-          // set user-agent
-          if let Some(user_agent) = user_agent {
-            let user_agent = self.env.new_string(user_agent)?;
-            self.env.call_method(
-              &web_settings,
-              "setUserAgentString",
-              "(Ljava/lang/String;)V",
-              &[(&user_agent).into()],
-            )?;
-          }
-
-          // disable javascript
-          if javascript_disabled {
-            self.env.call_method(
-              &web_settings,
-              "setJavaScriptEnabled",
-              "(Z)V",
-              &[false.into()],
-            )?;
-          }
-
-          let webview_class_name = format!("{}/RustWebView", PACKAGE.get().unwrap());
-          if !creation.0.live_on_main(&mut self.env)? {
-            return Ok(());
-          }
-          self.env.call_method(
-            &activity,
-            "setWebView",
-            format!("(L{webview_class_name};)V"),
-            &[(&webview).into()],
-          )?;
-          // Navigation
-          if let Some(u) = url {
-            if let Ok(url) = self.env.new_string(u) {
-              load_url(&mut self.env, &webview, &url, headers, true)?;
-            }
-          } else if let Some(h) = html {
-            if let Ok(html) = self.env.new_string(h) {
-              load_html(&mut self.env, &webview, &html)?;
-            }
-          }
-          // Enable devtools
-          #[cfg(any(debug_assertions, feature = "devtools"))]
-          self.env.call_static_method(
-            &rust_webview_class,
-            "setWebContentsDebuggingEnabled",
-            "(Z)V",
-            &[devtools.into()],
-          )?;
-          if transparent {
-            set_background_color(&mut self.env, &webview, (0, 0, 0, 0))?;
-          } else if let Some(color) = background_color {
-            set_background_color(&mut self.env, &webview, color)?;
-          }
-          // Create and set webview client
-          let client_class_name = format!("{}/RustWebViewClient", PACKAGE.get().unwrap());
-          let rust_webview_client_class =
-            find_class(&mut self.env, &activity, client_class_name.clone())?;
-          let webview_client = self.env.new_object(
-            &rust_webview_client_class,
-            format!("(L{webview_class_name};Landroid/content/Context;)V"),
-            &[(&webview).into(), (&activity).into()],
-          )?;
-          self.env.call_method(
-            &webview,
-            "setWebViewClient",
-            "(Landroid/webkit/WebViewClient;)V",
-            &[(&webview_client).into()],
-          )?;
-          // set webchrome client
-          self.env.call_method(
-            &webview,
-            "setWebChromeClient",
-            "(Landroid/webkit/WebChromeClient;)V",
-            &[web_chrome_client.as_obj().into()],
-          )?;
-
-          // Add javascript interface (IPC)
-          let ipc_class = find_class(
-            &mut self.env,
-            &activity,
-            format!("{}/Ipc", PACKAGE.get().unwrap()),
-          )?;
-          let ipc = self.env.new_object(
-            ipc_class,
-            format!("(L{webview_class_name};L{client_class_name};)V"),
-            &[(&webview).into(), (&webview_client).into()],
-          )?;
-          let ipc_str = self.env.new_string("ipc")?;
-          self.env.call_method(
-            &webview,
-            "addJavascriptInterface",
-            "(Ljava/lang/Object;Ljava/lang/String;)V",
-            &[(&ipc).into(), (&ipc_str).into()],
-          )?;
-
-          // Set content view
-          if !creation.0.live_on_main(&mut self.env)? {
-            return Ok(());
-          }
-          self.env.call_method(
-            &activity,
-            "setContentView",
-            "(Landroid/view/View;)V",
-            &[(&webview).into()],
-          )?;
-
-          if let Some(on_webview_created) = on_webview_created {
-            if let Err(_e) = on_webview_created(super::Context {
-              env: &mut self.env,
-              activity: &activity,
-              webview: &webview,
-            }) {
-              #[cfg(feature = "tracing")]
-              tracing::warn!("failed to run webview created hook: {_e}");
-            }
-          }
-
-          if !creation.0.live_on_main(&mut self.env)? {
-            return Ok(());
-          }
-          creation.1 = true;
-          registered.1 = true;
         }
-        WebViewMessage::Eval(script, callback) => {
-          if let Some(webview) = get_webview(activity_id) {
-            let Ok(origin) = super::origin::capture_webview_origin(&mut self.env, webview.as_obj())
-            else {
-              return Ok(());
-            };
-            let Some(callback) = callback else {
-              let s = self.env.new_string(script)?;
-              self.env.call_method(
-                webview.as_obj(),
-                "evaluateJavascript",
-                "(Ljava/lang/String;Landroid/webkit/ValueCallback;)V",
-                &[(&s).into(), (&JObject::null()).into()],
-              )?;
-              return Ok(());
-            };
-            let Some(id) = super::next_eval_id() else {
-              return Ok(());
-            };
 
-            #[cfg(feature = "tracing")]
-            let span = std::sync::Mutex::new(Some(SendEnteredSpan(
-              tracing::debug_span!("wry::eval").entered(),
-            )));
-
-            let callback: EvalCallback = Box::new(move |result: String| {
-              #[cfg(feature = "tracing")]
-              span.lock().unwrap().take();
-              callback(result);
-            });
-            {
-              let mut pending = EVAL_CALLBACKS.get_or_init(Default::default).lock().unwrap();
-              if pending.len() >= 64 || pending.contains_key(&id) {
-                return Ok(());
-              }
-              pending.insert(id, PendingEval { origin, callback });
-            }
-            let evaluated = (|| -> JniResult<()> {
-              let s = self.env.new_string(script)?;
-              self.env.call_method(
-                webview.as_obj(),
-                "evalScript",
-                "(ILjava/lang/String;)V",
-                &[id.into(), (&s).into()],
-              )?;
-              Ok(())
-            })();
-            if evaluated.is_err() {
-              let cancelled = EVAL_CALLBACKS
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap()
-                .remove(&id);
-              drop(cancelled);
-            }
-            evaluated?;
+        let webview_class_name = format!("{package}/RustWebView");
+        if !creation.0.live_on_main(&mut self.env)? {
+          return Ok(());
+        }
+        self.env.call_method(
+          &activity,
+          "setWebView",
+          format!("(L{webview_class_name};)V"),
+          &[(&webview).into()],
+        )?;
+        // Navigation
+        if let Some(u) = url {
+          if let Ok(url) = self.env.new_string(u) {
+            load_url(&mut self.env, &webview, &url, headers, true)?;
+          }
+        } else if let Some(h) = html {
+          if let Ok(html) = self.env.new_string(h) {
+            load_html(&mut self.env, &webview, &html)?;
           }
         }
-        WebViewMessage::SetBackgroundColor(background_color) => {
-          if let Some(webview) = get_webview(activity_id) {
-            set_background_color(&mut self.env, webview.as_obj(), background_color)?;
-          }
+        // Enable devtools
+        #[cfg(any(debug_assertions, feature = "devtools"))]
+        self.env.call_static_method(
+          &rust_webview_class,
+          "setWebContentsDebuggingEnabled",
+          "(Z)V",
+          &[devtools.into()],
+        )?;
+        if transparent {
+          set_background_color(&mut self.env, &webview, (0, 0, 0, 0))?;
+        } else if let Some(color) = background_color {
+          set_background_color(&mut self.env, &webview, color)?;
         }
-        WebViewMessage::GetWebViewVersion(tx) => {
-          if let Some(activity) = activity_proxy(activity_id).map(|p| p.activity.clone()) {
-            match self
-              .env
-              .call_method(activity, "getVersion", "()Ljava/lang/String;", &[])
-              .and_then(|v| v.l())
-              .and_then(|s| {
-                let s = JString::from(s);
-                self
-                  .env
-                  .get_string(&s)
-                  .map(|v| v.to_string_lossy().to_string())
-              }) {
-              Ok(version) => {
-                let _ = tx.send(Ok(version));
-              }
-              Err(e) => {
-                let _ = tx.send(Err(e.into()));
-              }
-            }
-          } else {
-            let _ = tx.send(Err(Error::ActivityNotFound));
-          }
-        }
-        WebViewMessage::GetUrl(tx) => {
-          if let Some(webview) = get_webview(activity_id) {
-            let url = self
-              .env
-              .call_method(webview.as_obj(), "getUrl", "()Ljava/lang/String;", &[])
-              .and_then(|v| v.l())
-              .and_then(|s| {
-                let s = JString::from(s);
-                self
-                  .env
-                  .get_string(&s)
-                  .map(|v| v.to_string_lossy().to_string())
-              })
-              .unwrap_or_default();
+        // Create and set webview client
+        let client_class_name = format!("{package}/RustWebViewClient");
+        let rust_webview_client_class =
+          find_class(&mut self.env, &activity, client_class_name.clone())?;
+        let webview_client = self.env.new_object(
+          &rust_webview_client_class,
+          format!("(L{webview_class_name};Landroid/content/Context;)V"),
+          &[(&webview).into(), (&activity).into()],
+        )?;
+        self.env.call_method(
+          &webview,
+          "setWebViewClient",
+          "(Landroid/webkit/WebViewClient;)V",
+          &[(&webview_client).into()],
+        )?;
+        // Create and set webchrome client
+        let rust_webchrome_client_class = find_class(
+          &mut self.env,
+          &activity,
+          format!("{package}/RustWebChromeClient"),
+        )?;
+        let web_chrome_client = self.env.new_object(
+          &rust_webchrome_client_class,
+          format!("(L{package}/WryActivity;L{webview_class_name};)V"),
+          &[(&activity).into(), (&webview).into()],
+        )?;
+        self.env.call_method(
+          &webview,
+          "setWebChromeClient",
+          "(Landroid/webkit/WebChromeClient;)V",
+          &[(&web_chrome_client).into()],
+        )?;
 
-            let _ = tx.send(url);
-          }
+        // Ipc registers itself as `window.ipc`
+        let ipc_class = find_class(&mut self.env, &activity, format!("{package}/Ipc"))?;
+        self.env.new_object(
+          ipc_class,
+          format!("(L{webview_class_name};L{client_class_name};)V"),
+          &[(&webview).into(), (&webview_client).into()],
+        )?;
+
+        // Set content view
+        if !creation.0.live_on_main(&mut self.env)? {
+          return Ok(());
         }
-        WebViewMessage::Jni(f) => {
-          match activity_proxy(activity_id).map(|p| {
-            let webview = if p
-              .view_origin
-              .as_ref()
-              .is_some_and(|origin| origin.is_live())
-            {
-              p.webview.clone()
-            } else {
-              None
-            };
-            (p.activity.clone(), webview)
+        self.env.call_method(
+          &activity,
+          "setContentView",
+          "(Landroid/view/View;)V",
+          &[(&webview).into()],
+        )?;
+
+        if let Some(on_webview_created) = on_webview_created {
+          if let Err(_e) = on_webview_created(super::Context {
+            env: &mut self.env,
+            activity: &activity,
+            webview: &webview,
           }) {
-            Some((activity, Some(webview))) => {
-              f(&mut self.env, &activity, webview.as_obj());
-            }
-            Some((activity, None)) => {
-              f(&mut self.env, &activity, &JObject::null());
-            }
-            _ => {
-              f(&mut self.env, &JObject::null(), &JObject::null());
-            }
+            #[cfg(feature = "tracing")]
+            tracing::warn!("failed to run webview created hook: {_e}");
           }
         }
-        WebViewMessage::OriginJni(origin, f) => {
-          if origin.live_on_main(&mut self.env).unwrap_or(false) {
-            f(
-              &mut self.env,
-              origin.activity_origin().activity(),
-              origin.webview(),
-            );
+
+        if !creation.0.live_on_main(&mut self.env)? {
+          return Ok(());
+        }
+        creation.1 = true;
+        registered.1 = true;
+      }
+      WebViewMessage::Eval(script, callback) => {
+        if let Some(webview) = get_webview(activity_id) {
+          let Ok(origin) = super::origin::capture_webview_origin(&mut self.env, webview.as_obj())
+          else {
+            return Ok(());
+          };
+          let Some(callback) = callback else {
+            let s = self.env.new_string(script)?;
+            self.env.call_method(
+              webview.as_obj(),
+              "evaluateJavascript",
+              "(Ljava/lang/String;Landroid/webkit/ValueCallback;)V",
+              &[(&s).into(), (&JObject::null()).into()],
+            )?;
+            return Ok(());
+          };
+          let Some(id) = super::next_eval_id() else {
+            return Ok(());
+          };
+
+          #[cfg(feature = "tracing")]
+          let span = std::sync::Mutex::new(Some(SendEnteredSpan(
+            tracing::debug_span!("wry::eval").entered(),
+          )));
+
+          let callback: EvalCallback = Box::new(move |result: String| {
+            #[cfg(feature = "tracing")]
+            span.lock().unwrap().take();
+            callback(result);
+          });
+          {
+            let mut pending = EVAL_CALLBACKS.get_or_init(Default::default).lock().unwrap();
+            if pending.len() >= 64 || pending.contains_key(&id) {
+              return Ok(());
+            }
+            pending.insert(id, PendingEval { origin, callback });
+          }
+          let evaluated = (|| -> JniResult<()> {
+            let s = self.env.new_string(script)?;
+            self.env.call_method(
+              webview.as_obj(),
+              "evalScript",
+              "(ILjava/lang/String;)V",
+              &[id.into(), (&s).into()],
+            )?;
+            Ok(())
+          })();
+          if evaluated.is_err() {
+            let cancelled = EVAL_CALLBACKS
+              .get_or_init(Default::default)
+              .lock()
+              .unwrap()
+              .remove(&id);
+            drop(cancelled);
+          }
+          evaluated?;
+        }
+      }
+      WebViewMessage::SetBackgroundColor(background_color) => {
+        if let Some(webview) = get_webview(activity_id) {
+          set_background_color(&mut self.env, webview.as_obj(), background_color)?;
+        }
+      }
+      WebViewMessage::GetWebViewVersion(tx) => {
+        if let Some(activity) = activity_proxy(activity_id).map(|p| p.activity) {
+          match self
+            .env
+            .call_method(activity, "getVersion", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .and_then(|s| {
+              let s = JString::from(s);
+              self
+                .env
+                .get_string(&s)
+                .map(|v| v.to_string_lossy().to_string())
+            }) {
+            Ok(version) => {
+              let _ = tx.send(Ok(version));
+            }
+            Err(e) => {
+              let _ = tx.send(Err(e.into()));
+            }
+          }
+        } else {
+          let _ = tx.send(Err(Error::ActivityNotFound));
+        }
+      }
+      WebViewMessage::GetUrl(tx) => {
+        if let Some(webview) = get_webview(activity_id) {
+          let url = self
+            .env
+            .call_method(webview.as_obj(), "getUrl", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .and_then(|s| {
+              let s = JString::from(s);
+              self
+                .env
+                .get_string(&s)
+                .map(|v| v.to_string_lossy().to_string())
+            })
+            .unwrap_or_default();
+
+          let _ = tx.send(url);
+        }
+      }
+      WebViewMessage::Jni(f) => {
+        match activity_proxy(activity_id).map(|p| {
+          let webview = if p
+            .view_origin
+            .as_ref()
+            .is_some_and(|origin| origin.is_live())
+          {
+            p.webview.clone()
           } else {
-            let _ = self.env.exception_clear();
+            None
+          };
+          (p.activity.clone(), webview)
+        }) {
+          Some((activity, Some(webview))) => {
+            f(&mut self.env, &activity, webview.as_obj());
+          }
+          Some((activity, None)) => {
+            f(&mut self.env, &activity, &JObject::null());
+          }
+          _ => {
             f(&mut self.env, &JObject::null(), &JObject::null());
           }
         }
-        WebViewMessage::LoadUrl(url, headers) => {
-          if let Some(webview) = get_webview(activity_id) {
-            let url = self.env.new_string(url)?;
-            load_url(&mut self.env, webview.as_obj(), &url, headers, false)?;
-          }
+      }
+      WebViewMessage::OriginJni(origin, f) => {
+        if origin.live_on_main(&mut self.env).unwrap_or(false) {
+          f(
+            &mut self.env,
+            origin.activity_origin().activity(),
+            origin.webview(),
+          );
+        } else {
+          let _ = self.env.exception_clear();
+          f(&mut self.env, &JObject::null(), &JObject::null());
         }
-        WebViewMessage::ClearAllBrowsingData => {
-          if let Some(webview) = get_webview(activity_id) {
-            self
-              .env
-              .call_method(webview, "clearAllBrowsingData", "()V", &[])?;
-          }
+      }
+      WebViewMessage::LoadUrl(url, headers) => {
+        if let Some(webview) = get_webview(activity_id) {
+          let url = self.env.new_string(url)?;
+          load_url(&mut self.env, webview.as_obj(), &url, headers, false)?;
         }
-        WebViewMessage::LoadHtml(html) => {
-          if let Some(webview) = get_webview(activity_id) {
-            let html = self.env.new_string(html)?;
-            load_html(&mut self.env, webview.as_obj(), &html)?;
-          }
+      }
+      WebViewMessage::ClearAllBrowsingData => {
+        if let Some(webview) = get_webview(activity_id) {
+          self
+            .env
+            .call_method(webview, "clearAllBrowsingData", "()V", &[])?;
         }
-        WebViewMessage::Reload => {
-          if let Some(webview) = get_webview(activity_id) {
-            reload(&mut self.env, webview.as_obj())?;
-          }
+      }
+      WebViewMessage::LoadHtml(html) => {
+        if let Some(webview) = get_webview(activity_id) {
+          let html = self.env.new_string(html)?;
+          load_html(&mut self.env, webview.as_obj(), &html)?;
         }
-        WebViewMessage::GetCookies(tx, url) => {
-          if let Some(webview) = get_webview(activity_id) {
-            let url = self.env.new_string(url)?;
-            let cookies = self
-              .env
-              .call_method(
-                webview,
-                "getCookies",
-                "(Ljava/lang/String;)Ljava/lang/String;",
-                &[(&url).into()],
-              )
-              .and_then(|v| v.l())
-              .and_then(|s| {
-                let s = JString::from(s);
-                self
-                  .env
-                  .get_string(&s)
-                  .map(|v| v.to_string_lossy().to_string())
-              })
-              .unwrap_or_default();
+      }
+      WebViewMessage::Reload => {
+        if let Some(webview) = get_webview(activity_id) {
+          reload(&mut self.env, webview.as_obj())?;
+        }
+      }
+      WebViewMessage::GoForward => {
+        if let Some(webview) = get_webview(activity_id) {
+          go_forward(&mut self.env, webview.as_obj())?;
+        }
+      }
+      WebViewMessage::GoBack => {
+        if let Some(webview) = get_webview(activity_id) {
+          go_back(&mut self.env, webview.as_obj())?;
+        }
+      }
+      WebViewMessage::CanGoForward(tx) => {
+        if let Some(webview) = get_webview(activity_id) {
+          let _ = tx.send(can_go_forward(&mut self.env, webview.as_obj())?);
+        }
+      }
+      WebViewMessage::CanGoBack(tx) => {
+        if let Some(webview) = get_webview(activity_id) {
+          let _ = tx.send(can_go_back(&mut self.env, webview.as_obj())?);
+        }
+      }
+      WebViewMessage::GetCookies(tx, url) => {
+        if let Some(webview) = get_webview(activity_id) {
+          let url = self.env.new_string(url)?;
+          let cookies = self
+            .env
+            .call_method(
+              webview,
+              "getCookies",
+              "(Ljava/lang/String;)Ljava/lang/String;",
+              &[(&url).into()],
+            )
+            .and_then(|v| v.l())
+            .and_then(|s| {
+              let s = JString::from(s);
+              self
+                .env
+                .get_string(&s)
+                .map(|v| v.to_string_lossy().to_string())
+            })
+            .unwrap_or_default();
 
-            let _ = tx.send(
-              cookies
-                .split("; ")
-                .flat_map(|c| cookie::Cookie::parse(c.to_string()))
-                .collect(),
-            );
-          }
+          let _ = tx.send(
+            cookies
+              .split("; ")
+              .flat_map(|c| cookie::Cookie::parse(c.to_string()))
+              .collect(),
+          );
         }
       }
     }
@@ -910,6 +923,24 @@ fn reload<'a>(env: &mut JNIEnv<'a>, webview: &JObject<'a>) -> JniResult<()> {
   Ok(())
 }
 
+fn go_forward<'a>(env: &mut JNIEnv<'a>, webview: &JObject<'a>) -> JniResult<()> {
+  env.call_method(webview, "goForward", "()V", &[])?;
+  Ok(())
+}
+
+fn go_back<'a>(env: &mut JNIEnv<'a>, webview: &JObject<'a>) -> JniResult<()> {
+  env.call_method(webview, "goBack", "()V", &[])?;
+  Ok(())
+}
+
+fn can_go_forward<'a>(env: &mut JNIEnv<'a>, webview: &JObject<'a>) -> JniResult<bool> {
+  Ok(env.call_method(webview, "canGoForward", "()Z", &[])?.z()?)
+}
+
+fn can_go_back<'a>(env: &mut JNIEnv<'a>, webview: &JObject<'a>) -> JniResult<bool> {
+  Ok(env.call_method(webview, "canGoBack", "()Z", &[])?.z()?)
+}
+
 fn set_background_color<'a>(
   env: &mut JNIEnv<'a>,
   webview: &JObject<'a>,
@@ -935,6 +966,10 @@ pub(crate) enum WebViewMessage {
   LoadUrl(String, Option<http::HeaderMap>),
   LoadHtml(String),
   Reload,
+  GoForward,
+  GoBack,
+  CanGoForward(Sender<bool>),
+  CanGoBack(Sender<bool>),
   ClearAllBrowsingData,
 }
 

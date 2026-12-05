@@ -19,10 +19,10 @@ name = "controller-app"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
-tauri = { version = "2.11.5", default-features = false, features = ["wry", "compression", "common-controls-v6", "x11", "dbus"] }
+tauri = { version = "2.13.0", default-features = false, features = ["wry", "compression", "common-controls-v6", "x11", "dbus"] }
 controller-runtime = { path = "../crates/controller-runtime" }
 presentation-i18n = { path = "../crates/presentation-i18n" }
 serde.workspace = true

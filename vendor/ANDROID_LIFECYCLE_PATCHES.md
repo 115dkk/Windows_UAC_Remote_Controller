@@ -29,6 +29,43 @@ Original package licensing and notices are retained.
 
 Existing vendored wry 0.55.1 retains its own LOCAL_PATCH.md history.
 
+### 2026-12-06: re-applied onto tauri 2.13
+
+tauri 2.13 is the first release whose Linux backend no longer pulls in glib
+< 0.20 (RUSTSEC-2024-0429), so the stack moved up. ROOT took each local patch
+as the difference between the official old crate and its vendored copy and
+re-applied it onto the official new crate, extracted from the local Cargo cache
+after Cargo checked it against the crates.io index. Hunks that did not apply or
+applied at the wrong place were ported by hand to the new upstream code; each
+crate's dated notes list what was adapted. The invariants below are unchanged.
+
+| Package | Official crate SHA-256 |
+| --- | --- |
+| tao 0.38.0 | 018765afffb658648fbdfa825af8f117ceee0499296811802d8359663932e7b7 |
+| tauri-runtime-wry 2.13.0 | 34a8d0c102664aaec2d2bfc4e8c4375e253a4192f574bb4352517c152643c6a8 |
+| tauri 2.13.0 | ad570590a6620bd7a767910958cdc581308bef2ccae4a2b794f0347aa5169b75 |
+| wry 0.58.2 | a9fadb3ce0a4ec6f7acddf364af8bbf14f5a1e532e5d5eed3b8141cdd3b3a774 |
+| tauri-codegen 2.8.0 | 96c0e6d4ad77790f6da7ac445f1a8908211785e5324bb6a9662582f3ac127231 |
+
+Adaptations in tao and tauri that upstream's changes forced:
+
+- tao 0.38 dropped `once_cell`; the lease module uses `std::sync::LazyLock`. Its
+  new per-window lifecycle events and `ActivityRequested` carry the patch's u64
+  logical generation, and `Window::drop` no longer releases the one-shot claim.
+- tauri-runtime-wry 2.13 already reports window creation through a mandatory
+  `Sender<Result<()>>`, so the patch's own completion channel was dropped.
+- tauri 2.13 moved pending mobile calls to `mobile_response.rs` and added
+  contextual mobile calls. Android dispatch keeps the patch's bounded map (64),
+  checked IDs and drop cancellation; iOS keeps upstream's `PendingCallGuard`.
+  The new `Invoke` constructor takes an Activity; `originatingWebView` is a
+  defaulted last parameter.
+- Upstream renamed the first-Activity native entries (`onFirstActivityCreate`,
+  `onFirstActivityCreateWry`); Kotlin forwards to them in the old order, Wry's
+  endpoint before the Rust app thread.
+
+None of this has been checked on an Android device. The Android lifecycle CI
+must pass before release.
+
 ## Licensing of this local patch set
 
 Original upstream portions retain their existing licenses/notices: Apache-2.0
@@ -78,7 +115,7 @@ address concrete Linux/Windows diagnostics without disabling diagnostic classes
 or excluding third-party paths. ROOT runs a fresh scan after changes.
 
 Added for the analyzer pinned at Rust 1.100.0 (ADR 0050): in
-`tauri-2.11.5/src/lib.rs`, `Manager::path` calls `State::inner` by path,
+`tauri-2.13.0/src/lib.rs` (first written for 2.11.5), `Manager::path` calls `State::inner` by path,
 `State::inner(&self.state::<PathResolver<R>>())`, where upstream writes the
 method call `self.state::<PathResolver<R>>().inner()`. It is the same function
 on the same value, with the same lifetime. That analyzer reported E0599, "no
