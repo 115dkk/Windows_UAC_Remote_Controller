@@ -65,6 +65,13 @@ hardware with a parked prompt.
 
 ## Why not a window message
 
+Amended 2026-12-06 by
+[ADR 0056](0056-a-parked-prompt-is-unfolded-onto-the-secure-desktop.md): the
+disassembly of consent.exe now shows what its interim window does with
+`WM_SYSCOMMAND`/`SC_RESTORE` (it unfolds the prompt) and with `WM_CLOSE` (the
+request fails with 1223). The helper posts the restore command first; the deny
+below still ends the process, the way verified on hardware on 2026-12-04.
+
 The parked window is a minimized window of consent.exe. Posting it a close or
 restore message would need write access to the user's desktop, and nothing
 shows what consent.exe does with it; a destroyed window with consent.exe still

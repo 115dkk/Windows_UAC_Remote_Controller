@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::peer_runtime::{PeerRuntimeError, ServiceSession, SessionCleanup, SessionProgress};
-use crate::probe_supervisor::{WatchLifecycle, WatchObservation};
+use crate::probe_supervisor::{ParkedNote, WatchLifecycle, WatchObservation};
 use crate::startup_phase::{
     ReadyRequest, RunningRequest, ready_handshake, run_platform_step, running_handshake,
 };
@@ -1071,6 +1071,18 @@ fn process_watch_observations(
                     WatchLifecycle::Unavailable => ServiceOutcome::WatcherUnavailable,
                 };
                 append(journal, ActivityEvent::Service(outcome))?;
+            }
+            WatchObservation::Parked(ParkedNote::Unfolded { count }) => {
+                crate::public_diagnostics::record(
+                    crate::public_diagnostics::Event::ParkedUnfolded { count },
+                );
+            }
+            WatchObservation::Parked(ParkedNote::UnfoldFailed { reason }) => {
+                crate::public_diagnostics::record(
+                    crate::public_diagnostics::Event::ParkedUnfoldFailed {
+                        reason: reason.into(),
+                    },
+                );
             }
             WatchObservation::Event(crate::WatchEvent::ParkedChanged { count }) => {
                 append(

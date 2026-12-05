@@ -9,7 +9,10 @@ use std::fmt;
 use windows_prompt_probe::supervision::{HelperMessage, ServiceMessage};
 pub use windows_prompt_probe::{
     ProbeReport, PromptAction,
-    supervision::{ApplyOutcome, GoneReason, ParkedCloseFailure, ReportOutcome, TargetIdentity},
+    supervision::{
+        ApplyOutcome, GoneReason, ParkedCloseFailure, ParkedUnfoldFailure, ReportOutcome,
+        TargetIdentity,
+    },
 };
 
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -181,9 +184,16 @@ pub(crate) enum WatchLifecycle {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ParkedNote {
+    Unfolded { count: u8 },
+    UnfoldFailed { reason: ParkedUnfoldFailure },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WatchObservation {
     Event(WatchEvent),
+    Parked(ParkedNote),
     Health(WatcherHealth),
     StartFailed(ProbeSupervisorError),
     Lifecycle(WatchLifecycle),

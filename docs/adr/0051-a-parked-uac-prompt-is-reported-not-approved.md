@@ -93,3 +93,16 @@ but it no longer waits for a click indefinitely. Unless the PC owner chose to
 keep it, the watch helper ends it as a denial after 120 seconds and the
 history records it as expired. See
 [ADR 0055](0055-an-expired-parked-prompt-is-denied.md).
+
+## Amendment, 2026-12-06: a parked prompt is unfolded
+
+The evidence's conclusion that only a real click wakes a parked prompt does
+not hold. Every attempt behind it ran from a non-elevated shell, whose
+messages User Interface Privilege Isolation keeps from consent.exe's SYSTEM
+window. consent.exe's interim window ends and lets the prompt switch to the
+secure desktop when it receives `WM_SYSCOMMAND` with `SC_RESTORE`, which is
+what a click on its taskbar button sends. Under the default setting the watch
+helper now posts exactly that, after rechecking the window's owner, and the
+prompt becomes an ordinary phone request. The census, the notice and the
+deny remain for a window that stays parked. See
+[ADR 0056](0056-a-parked-prompt-is-unfolded-onto-the-secure-desktop.md).

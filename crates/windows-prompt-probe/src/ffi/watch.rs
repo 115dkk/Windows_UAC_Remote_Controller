@@ -4,22 +4,24 @@
 //! The authenticated pipe peer and absolute lifetime are fixed before this runs.
 
 use super::{
-    Candidate, candidate_for, end_parked_prompt, enumerate_matching_without_budget,
-    enumerate_without_budget, object_name, parked_candidate_for,
+    Candidate, alive, candidate_for, end_parked_prompt, enumerate_matching_without_budget,
+    enumerate_without_budget, image_matches, object_name, parked_candidate_for,
     pipe_client::{WatchChannel, WatchRead},
-    resources::{CleanupLog, OwnedDesktop},
+    process_creation,
+    resources::{CleanupLog, OwnedDesktop, OwnedHandle},
     security, system_consent_path, uia, verify_input_desktop, verify_window_station,
     watch_transition::{
         Census, CycleAction, CycleFault, CyclePlan, Observation, OutcomeObservation, Tracked,
         Transition, WatchState, WindowIdentity, cycle_action, fold_outcome_observations,
     },
+    window_owner,
 };
 use crate::{
-    NativeOperation, ProbeCounts, ProbeFailure, ProbeReport,
+    NativeOperation, ProbeCounts, ProbeError, ProbeFailure, ProbeReport,
     parked_expiry::{ParkedExpiry, ParkedWindow},
     supervision::{
         ApplyOutcome, HelperMessage, MAX_PARKED_PROMPTS, PARKED_DEADLINE, ParkedPolicy,
-        RefusalReason, ServiceMessage, TargetIdentity,
+        ParkedUnfoldFailure, RefusalReason, ServiceMessage, TargetIdentity,
     },
 };
 use std::{
@@ -28,14 +30,17 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{HANDLE, HWND, LPARAM, WPARAM},
     System::{
         StationsAndDesktops::{
             DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, OpenInputDesktop, SetThreadDesktop,
         },
-        Threading::{GetCurrentProcess, GetCurrentProcessId},
+        Threading::{
+            GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        },
     },
-    UI::WindowsAndMessaging::GetClassNameW,
+    UI::WindowsAndMessaging::{GetClassNameW, PostMessageW, SC_RESTORE, WM_SYSCOMMAND},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -147,10 +152,77 @@ pub(super) fn run(
             if state.parked_census_due(Instant::now()) {
                 let attempted_at = Instant::now();
                 let census = scoped_parked_census(desktop.raw(), session, &image, cleanup).ok();
+                let mut unfolded = 0u8;
                 if let Some(windows) = &census {
                     // Observe every successful census even while the current policy
                     // keeps waiting, so a later policy change retains first-seen time.
                     parked_expiry.observe(attempted_at, windows);
+                    if parked_policy == ParkedPolicy::DenyAfterDeadline {
+                        let still = parked_expiry.take_still_parked();
+                        for _ in 0..still {
+                            state = publish_observation(
+                                channel,
+                                state,
+                                Observation::ParkedUnfoldFailed {
+                                    reason: ParkedUnfoldFailure::StillParked,
+                                },
+                            )?;
+                        }
+
+                        let candidates = parked_expiry.unfold_candidates();
+                        for &candidate in &candidates {
+                            parked_expiry.mark_unfold_attempted(candidate);
+                        }
+                        if !candidates.is_empty() {
+                            match scoped_parked_unfold(
+                                desktop.raw(),
+                                &candidates,
+                                session,
+                                &image,
+                                cleanup,
+                            ) {
+                                Ok(outcomes) => {
+                                    let mut failures = Vec::new();
+                                    for (_window, outcome) in outcomes {
+                                        match outcome {
+                                            Ok(()) => {
+                                                unfolded = unfolded.checked_add(1).ok_or(())?;
+                                                lab_note!(
+                                                    "parked unfold posted: pid={} hwnd={:#x}",
+                                                    _window.pid,
+                                                    _window.hwnd
+                                                );
+                                            }
+                                            Err(reason) => {
+                                                lab_note!("parked unfold skipped: {reason:?}");
+                                                failures.push(reason);
+                                            }
+                                        }
+                                    }
+                                    if unfolded > 0 {
+                                        state = publish_observation(
+                                            channel,
+                                            state,
+                                            Observation::ParkedUnfolded { count: unfolded },
+                                        )?;
+                                    }
+                                    for reason in failures {
+                                        state = publish_observation(
+                                            channel,
+                                            state,
+                                            Observation::ParkedUnfoldFailed { reason },
+                                        )?;
+                                    }
+                                }
+                                Err(()) => {
+                                    lab_note!(
+                                        "parked unfold worker failed; candidates={}",
+                                        candidates.len()
+                                    );
+                                }
+                            }
+                        }
+                    }
                 } else {
                     // An optional census failure keeps both the previous count and
                     // expiry state.
@@ -158,7 +230,12 @@ pub(super) fn run(
                 }
                 let count = census
                     .as_ref()
-                    .map(|windows| u8::try_from(windows.len()).map_err(|_| ()))
+                    .map(|windows| {
+                        u8::try_from(windows.len())
+                            .map_err(|_| ())?
+                            .checked_sub(unfolded)
+                            .ok_or(())
+                    })
                     .transpose()?;
                 state = publish_observation(
                     channel,
@@ -322,6 +399,117 @@ fn parked_close_allowed(cleanup: &CleanupLog) -> Result<bool> {
     Ok(!name.eq_ignore_ascii_case("Winlogon"))
 }
 
+fn unfold_parked_prompt(
+    window: ParkedWindow,
+    session: u32,
+    image: &[u16],
+    cleanup: &CleanupLog,
+) -> std::result::Result<(), ParkedUnfoldFailure> {
+    let value = usize::try_from(window.hwnd)
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or(ParkedUnfoldFailure::IdentityChanged)?;
+    let hwnd = HWND(value as *mut c_void);
+    if !parked_class_matches(hwnd) {
+        return Err(ParkedUnfoldFailure::IdentityChanged);
+    }
+    let owner = window_owner(hwnd).map_err(|_| ParkedUnfoldFailure::IdentityChanged)?;
+    if owner.1 != window.pid {
+        return Err(ParkedUnfoldFailure::IdentityChanged);
+    }
+
+    // SAFETY: fixed least-required query/synchronize rights for a rechecked
+    // census PID, with no inheritance. The acquired handle is owned below.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            window.pid,
+        )
+    }
+    .map_err(|_| ParkedUnfoldFailure::IdentityChanged)?;
+    let process = OwnedHandle::acquired(raw, NativeOperation::CloseProcess, cleanup)
+        .map_err(|_| ParkedUnfoldFailure::IdentityChanged)?;
+
+    let identity_matches = (|| -> std::result::Result<bool, ProbeError> {
+        if !image_matches(process.raw(), image)? {
+            return Ok(false);
+        }
+        security::native64(process.raw())?;
+        security::process_identity(process.raw(), window.pid, Some(session), cleanup)?;
+        if process_creation(process.raw())? != window.created {
+            return Ok(false);
+        }
+        alive(process.raw())?;
+        Ok(true)
+    })();
+    if !matches!(identity_matches, Ok(true))
+        || window_owner(hwnd).ok() != Some(owner)
+        || !parked_class_matches(hwnd)
+    {
+        return Err(ParkedUnfoldFailure::IdentityChanged);
+    }
+
+    // SAFETY: the revalidated OS-enumerated HWND and fixed bounded scalar message
+    // arguments are copied by PostMessageW; no pointer or borrowed data is sent.
+    if let Err(_error) = unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_RESTORE as usize),
+            LPARAM(0),
+        )
+    } {
+        lab_note!(
+            "parked unfold post failed: pid={} error={:?}",
+            window.pid,
+            _error.code()
+        );
+        return Err(ParkedUnfoldFailure::PostFailed);
+    }
+    Ok(())
+}
+
+fn scoped_parked_unfold(
+    desktop: HDESK,
+    windows: &[ParkedWindow],
+    session: u32,
+    image: &[u16],
+    cleanup: &CleanupLog,
+) -> Result<Vec<(ParkedWindow, std::result::Result<(), ParkedUnfoldFailure>)>> {
+    let token = desktop.0 as usize;
+    let cleanup = Arc::clone(cleanup);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || worker_parked_unfold(token, windows, session, image, &cleanup))
+            .join()
+            .map_err(|_| ())?
+    })
+}
+
+fn worker_parked_unfold(
+    token: usize,
+    windows: &[ParkedWindow],
+    session: u32,
+    image: &[u16],
+    cleanup: &CleanupLog,
+) -> Result<Vec<(ParkedWindow, std::result::Result<(), ParkedUnfoldFailure>)>> {
+    security::reject_impersonation(cleanup).map_err(|_| ())?;
+    // SAFETY: private token is a parent-owned HDESK retained through this scoped join.
+    let desktop = HDESK(token as *mut c_void);
+    // SAFETY: this fresh worker has created no USER or COM objects. This is its
+    // first USER call, and the parent retains the desktop until the worker joins.
+    unsafe { SetThreadDesktop(desktop) }.map_err(|_| ())?;
+    let mut outcomes = Vec::with_capacity(windows.len());
+    for &window in windows {
+        outcomes.push((
+            window,
+            unfold_parked_prompt(window, session, image, cleanup),
+        ));
+    }
+    Ok(outcomes)
+}
+
 fn scoped_parked_census(
     desktop: HDESK,
     session: u32,
@@ -376,7 +564,7 @@ fn parked_class_matches(hwnd: windows::Win32::Foundation::HWND) -> bool {
     // Window class names are at most 256 characters; one more unit shows truncation.
     let mut units = [0u16; 258];
     // SAFETY: read-only class query into an initialized bounded buffer for a
-    // handle returned by this desktop's synchronous enumeration.
+    // handle from this desktop's enumeration or a bounded prior census.
     let length = unsafe { GetClassNameW(hwnd, &mut units) };
     let Some(length) = usize::try_from(length)
         .ok()

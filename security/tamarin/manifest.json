@@ -36,11 +36,11 @@
     },
     {
       "path": "crates/windows-prompt-probe/src/ffi/watch.rs",
-      "sha256": "430c13b58c90eb9d7d780f72f7b1161d43d744d6e0bde39e409aeb3f4f78855f"
+      "sha256": "5958cc2f37f79efbda509f3cd081248b2fe5c24191c54878b90e71538e33adbf"
     },
     {
       "path": "crates/windows-prompt-probe/src/ffi/watch_transition.rs",
-      "sha256": "137d9c091acabd3dc34f0bb94b2c489e4a5407329850693d3b268a8810ad1726"
+      "sha256": "811738c5c8c72fc19833a9b445e65400a6de5f04964fa0c494575ff46449f235"
     },
     {
       "path": "crates/phone-request-core/src/inbox.rs",

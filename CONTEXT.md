@@ -9,12 +9,15 @@ not a general remote desktop or arbitrary remote execution tool.
 - **Prompt**: the actual Windows-owned request on the relevant user's Secure
   Desktop. A title, PID, screenshot or process name alone is not prompt identity.
 - **Parked prompt**: a Prompt Windows left on the taskbar because the program
-  that asked was not in front. It is not on the Secure Desktop, never becomes a
-  Request and cannot be decided from a phone. Unless the PC owner chose to keep
-  it, the watch helper ends it as a denial once it has waited 120 seconds, and
-  the history records it as expired, not denied. See
-  [ADR0051](docs/adr/0051-a-parked-uac-prompt-is-reported-not-approved.md) and
-  [ADR0055](docs/adr/0055-an-expired-parked-prompt-is-denied.md).
+  that asked could not take the foreground. While parked it is not on the
+  Secure Desktop, is not a Request and cannot be decided from a phone. Unless
+  the PC owner chose to keep it, the watch helper first sends it consent.exe's
+  restore command so it moves to the Secure Desktop and becomes an ordinary
+  Request; one that stays parked is ended as a denial once it has waited 120
+  seconds, and the history records it as expired, not denied. See
+  [ADR0051](docs/adr/0051-a-parked-uac-prompt-is-reported-not-approved.md),
+  [ADR0055](docs/adr/0055-an-expired-parked-prompt-is-denied.md) and
+  [ADR0056](docs/adr/0056-a-parked-prompt-is-unfolded-onto-the-secure-desktop.md).
 - **Request**: immutable information about one prompt, its PC/session identity,
   unpredictable challenge, content digest and bounded lifetime.
 - **Request lease**: one immutable signed binding within a live Prompt's Request
