@@ -82,6 +82,17 @@ $requestScript = Join-Path $WorkDir 'uac-lab-parked-request.ps1'
 @'
 param([Parameter(Mandatory)][string]$log)
 $ErrorActionPreference = 'Stop'
+"script started: temp={0}" -f $env:TEMP | Out-File -FilePath $log -Append -Encoding utf8
+trap {
+    "script failed: {0}" -f $_.Exception.Message | Out-File -FilePath $log -Append -Encoding utf8
+    exit 4
+}
+# Add-Type compiles into the temporary folder; a first logon may not have created the profile's one yet.
+if (-not $env:TEMP -or -not (Test-Path -LiteralPath $env:TEMP)) {
+    $env:TEMP = Join-Path (Split-Path -Parent $log) ('uac-lab-temp-' + $env:USERNAME)
+    $env:TMP = $env:TEMP
+    New-Item -ItemType Directory -Force $env:TEMP | Out-Null
+}
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -173,11 +184,27 @@ function Read-DiagnosticKinds([long]$SinceUnixMs) {
 }
 
 function Set-ParkedPolicy([string]$Policy) {
-    $output = (& $ServiceExe parked $Policy 2>&1 | Out-String).Trim()
-    $line = "parked $Policy -> exit=$LASTEXITCODE $output"
-    # The service forwards a changed setting to its running helper; give it a few census cycles.
-    Start-Sleep -Seconds 3
-    $line
+    # A running service takes this setting only from an elevated split-token CLI (TokenElevationTypeFull). The
+    # runner's built-in administrator has no split token, so the lab changes the setting while the service is
+    # stopped, the same path an installer or a stopped service uses, and starts the service again. The new helper
+    # receives the setting before it counts parked windows.
+    $stop = (& $ServiceExe stop 2>&1 | Out-String).Trim()
+    $stopExit = $LASTEXITCODE
+    for ($i = 0; $i -lt 30; $i++) {
+        if ((& $ServiceExe status 2>&1 | Out-String) -match '"state":"stopped"') { break }
+        Start-Sleep -Seconds 1
+    }
+    $set = (& $ServiceExe parked $Policy 2>&1 | Out-String).Trim()
+    $setExit = $LASTEXITCODE
+    $start = (& $ServiceExe start 2>&1 | Out-String).Trim()
+    $running = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        if ((& $ServiceExe status 2>&1 | Out-String) -match '"state":"running"') { $running = $true; break }
+        Start-Sleep -Seconds 2
+    }
+    # Let the watch helper start and take its first census.
+    Start-Sleep -Seconds 5
+    "parked $Policy -> stop_exit=$stopExit set_exit=$setExit running=$running set=[$set] start=[$start] stop=[$stop]" -replace '\s+', ' '
 }
 
 function Invoke-ParkedRound([string]$Name, [string]$Policy) {
@@ -197,7 +224,7 @@ function Invoke-ParkedRound([string]$Name, [string]$Policy) {
     $log = Join-Path $WorkDir ('uac-lab-parked-{0}.log' -f $Name)
     Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
     try {
-        Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $requestScript, '-log', $log -Credential $adminCredential -WorkingDirectory $WorkDir | Out-Null
+        Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $requestScript, '-log', $log -Credential $adminCredential -LoadUserProfile -WorkingDirectory $WorkDir | Out-Null
         $round.request_start = 'started'
     } catch {
         $round.request_start = "failed: $($_.Exception.Message)"
