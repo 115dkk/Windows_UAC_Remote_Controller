@@ -47,6 +47,9 @@ crate's dated notes list what was adapted. The invariants below are unchanged.
 | wry 0.58.2 | a9fadb3ce0a4ec6f7acddf364af8bbf14f5a1e532e5d5eed3b8141cdd3b3a774 |
 | tauri-codegen 2.8.0 | 96c0e6d4ad77790f6da7ac445f1a8908211785e5324bb6a9662582f3ac127231 |
 
+The tauri-codegen override was removed later the same day; Cargo now takes the
+official 2.8.0 with the checksum above (docs/adr/0050, amendment).
+
 Adaptations in tao and tauri that upstream's changes forced:
 
 - tao 0.38 dropped `once_cell`; the lease module uses `std::sync::LazyLock`. Its
@@ -65,6 +68,30 @@ Adaptations in tao and tauri that upstream's changes forced:
 
 None of this has been checked on an Android device. The Android lifecycle CI
 must pass before release.
+
+### Upstream 2.13 counterparts, and why they do not replace the patch
+
+tauri 2.13 added two features aimed at the same failures. Neither carries the
+physical identity the invariants below require, so the patch stays.
+
+- `RunEvent::ActivityRequested` with `WebviewWindowBuilder::activity_id`
+  attaches a window to an Activity that has none, which is the failure ROOT
+  reproduced at e423727. The id is `WryActivity.id`: the saved-state or intent
+  `__wryActivityId`, else `hashCode()`. tao keeps it across configuration
+  recreation on purpose (`ndk_glue.rs`: "the activity keeps its ID when it is
+  recreated"), so it names a logical Activity, not a physical generation, and
+  a `hashCode()` can come back on a later instance. Selecting by it is the ID
+  reconstruction the first invariant rules out.
+- `PluginHandle::run_mobile_plugin_with_webview` hands Kotlin the Activity of
+  a `Webview` looked up by label when the call is dispatched. A JavaScript
+  `invoke` of a mobile plugin command still reaches Kotlin with no origin at
+  all (`webview/mod.rs` passes `None` to `plugin::mobile::run_command`).
+  `DeviceStatePlugin.dispatch` needs the WebView object captured at the native
+  IPC entry, which only this patch's `originatingWebView` supplies.
+
+Dropping the patch for these would retire two invariants and the stale-view
+tests in `src-tauri/src/mobile.rs`. That is a security-model decision for the
+owner, not an upgrade step.
 
 ## Licensing of this local patch set
 

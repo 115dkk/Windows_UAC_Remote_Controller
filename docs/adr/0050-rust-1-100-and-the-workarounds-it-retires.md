@@ -147,6 +147,11 @@ Not applied:
   (`vendor/tauri-codegen/LOCAL_PATCH.md`, `vendor/wry/LOCAL_PATCH.md` and the
   analyzer section of `vendor/ANDROID_LIFECYCLE_PATCHES.md`). Whether the
   1.100 analyzer still needs each of them was not tested.
+  Amended 2026-12-06: the `tauri-codegen` patch was tested and is gone. The
+  gate passed on Windows with the official 2.8.0, because this analyzer
+  expands `include_bytes!` to its own builtin. The analyzer edits inside the
+  Wry and lifecycle patches stay untested; those patches remain for other
+  reasons.
 
 ## Verification
 

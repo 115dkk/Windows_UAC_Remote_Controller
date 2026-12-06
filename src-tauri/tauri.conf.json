@@ -21,7 +21,8 @@
         "minWidth": 760,
         "minHeight": 580,
         "decorations": true,
-        "resizable": true
+        "resizable": true,
+        "browserAcceleratorKeys": false
       }
     ],
     "security": {

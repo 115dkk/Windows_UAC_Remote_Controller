@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/tauri-codegen", "vendor/wry"]
+exclude = ["vendor/wry"]
 members = [
     "crates/approval-protocol",
     "crates/approval-core",
@@ -71,9 +71,6 @@ debug = 1
 debug-assertions = true
 
 [patch.crates-io]
-# Upstream context generation with an explicit cached-icon array length; see
-# vendor/tauri-codegen/LOCAL_PATCH.md. No runtime/security behavior is replaced.
-tauri-codegen = { path = "vendor/tauri-codegen" }
 # Android template API compatibility only; see vendor/wry/LOCAL_PATCH.md.
 wry = { path = "vendor/wry" }
 # Exact existing-Activity attachment and physical-view IPC ownership on Android.

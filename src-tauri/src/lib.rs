@@ -15,6 +15,7 @@ mod taskbar;
 #[cfg(not(target_os = "android"))]
 use controller_runtime::{AppIssue, AppPrivateDirectory, AppRuntime, Platform, PlatformAdapter};
 use tauri::Manager;
+use tauri::webview::{PermissionKind, PermissionResponse};
 
 macro_rules! lab_startup_note {
     ($stage:literal) => {
@@ -66,12 +67,21 @@ fn local_navigation(url: &tauri::Url) -> bool {
     }
 }
 
+/// No page asks for a browser permission, so every kind is refused (ADR 0057).
+/// Wry's Android client would otherwise hand a page the camera that the phone
+/// app holds for its native QR scanner.
+fn refuse_web_permission(_kind: PermissionKind) -> PermissionResponse {
+    PermissionResponse::Deny
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     lab_startup_note!("run_enter");
     #[cfg(all(windows, feature = "lab-startup-notes"))]
     windows_service_host::lab_probe_pairing_offer();
-    let builder = tauri::Builder::default().plugin(mobile::init());
+    let builder = tauri::Builder::default()
+        .on_permission_request(|_, kind| refuse_web_permission(kind))
+        .plugin(mobile::init());
     lab_startup_note!("builder_ready");
     let app = builder
         .setup(|app| {
@@ -167,6 +177,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::local_navigation;
+    use super::refuse_web_permission;
+    use tauri::webview::{PermissionKind, PermissionResponse};
+
+    #[test]
+    fn every_web_permission_kind_is_refused() {
+        for kind in [
+            PermissionKind::Camera,
+            PermissionKind::Microphone,
+            PermissionKind::Geolocation,
+            PermissionKind::Notifications,
+            PermissionKind::ClipboardRead,
+            PermissionKind::DisplayCapture,
+            PermissionKind::MediaKeySystemAccess,
+            PermissionKind::FileSystemAccess,
+            PermissionKind::Other,
+        ] {
+            assert_eq!(refuse_web_permission(kind), PermissionResponse::Deny);
+        }
+    }
+
     #[test]
     fn only_local_application_origins_may_navigate() {
         for allowed in [
