@@ -25,10 +25,19 @@ struct SeenWindow {
     first_seen: Instant,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct UnfoldAttempt {
+    window: ParkedWindow,
+    census: u64,
+    reported: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ParkedExpiry {
     windows: Vec<SeenWindow>,
     attempted: Vec<(u32, u64)>,
+    census: u64,
+    unfold_attempts: Vec<UnfoldAttempt>,
 }
 
 impl ParkedExpiry {
@@ -37,9 +46,10 @@ impl ParkedExpiry {
     }
 
     /// Applies one successful census. New windows start at `now`, and windows
-    /// absent from this census are forgotten. Attempts are retained only while
-    /// that process still owns at least one observed window.
+    /// absent from this census are forgotten. Close attempts remain while that
+    /// process owns an observed window; unfold attempts require the exact window.
     pub(crate) fn observe(&mut self, now: Instant, windows: &[ParkedWindow]) {
+        self.census = self.census.wrapping_add(1);
         let mut observed = Vec::with_capacity(usize::from(MAX_PARKED_PROMPTS));
         for &window in windows {
             if observed.len() == usize::from(MAX_PARKED_PROMPTS) {
@@ -64,6 +74,51 @@ impl ParkedExpiry {
                 .iter()
                 .any(|seen| seen.window.pid == pid && seen.window.created == created)
         });
+        self.unfold_attempts.retain(|attempt| {
+            self.windows
+                .iter()
+                .any(|seen| seen.window == attempt.window)
+        });
+    }
+
+    pub(crate) fn unfold_candidates(&self) -> Vec<ParkedWindow> {
+        self.windows
+            .iter()
+            .filter(|seen| {
+                !self
+                    .unfold_attempts
+                    .iter()
+                    .any(|attempt| attempt.window == seen.window)
+            })
+            .map(|seen| seen.window)
+            .collect()
+    }
+
+    pub(crate) fn mark_unfold_attempted(&mut self, window: ParkedWindow) {
+        if self.windows.iter().any(|seen| seen.window == window)
+            && !self
+                .unfold_attempts
+                .iter()
+                .any(|attempt| attempt.window == window)
+            && self.unfold_attempts.len() < usize::from(MAX_PARKED_PROMPTS)
+        {
+            self.unfold_attempts.push(UnfoldAttempt {
+                window,
+                census: self.census,
+                reported: false,
+            });
+        }
+    }
+
+    pub(crate) fn take_still_parked(&mut self) -> u8 {
+        let mut count = 0u8;
+        for attempt in &mut self.unfold_attempts {
+            if attempt.census != self.census && !attempt.reported {
+                attempt.reported = true;
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
 
     /// Returns unattempted processes whose every current window has reached the
@@ -241,6 +296,93 @@ mod tests {
                 windows: 1,
             }]
         );
+    }
+
+    #[test]
+    fn unfold_candidate_is_returned_only_until_its_attempt_is_recorded() {
+        let start = Instant::now();
+        let parked = window(1, 2, 3);
+        let mut expiry = ParkedExpiry::new();
+        expiry.observe(start, &[parked]);
+
+        assert_eq!(expiry.unfold_candidates(), [parked]);
+        expiry.mark_unfold_attempted(parked);
+        expiry.mark_unfold_attempted(parked);
+        assert!(expiry.unfold_candidates().is_empty());
+        expiry.observe(start + Duration::from_secs(1), &[parked]);
+        assert!(expiry.unfold_candidates().is_empty());
+        assert_eq!(expiry.unfold_attempts.len(), 1);
+    }
+
+    #[test]
+    fn unfold_attempt_is_forgotten_after_the_exact_window_leaves() {
+        let start = Instant::now();
+        let parked = window(1, 2, 3);
+        let mut expiry = ParkedExpiry::new();
+        expiry.observe(start, &[parked]);
+        expiry.mark_unfold_attempted(parked);
+        expiry.observe(start + Duration::from_secs(1), &[]);
+        expiry.observe(start + Duration::from_secs(2), &[parked]);
+
+        assert_eq!(expiry.unfold_candidates(), [parked]);
+    }
+
+    #[test]
+    fn still_parked_is_reported_once_and_only_after_a_later_census() {
+        let start = Instant::now();
+        let parked = window(1, 2, 3);
+        let mut expiry = ParkedExpiry::new();
+        expiry.observe(start, &[parked]);
+        expiry.mark_unfold_attempted(parked);
+
+        assert_eq!(expiry.take_still_parked(), 0);
+        expiry.observe(start + Duration::from_secs(1), &[parked]);
+        assert_eq!(expiry.take_still_parked(), 1);
+        assert_eq!(expiry.take_still_parked(), 0);
+        expiry.observe(start + Duration::from_secs(2), &[parked]);
+        assert_eq!(expiry.take_still_parked(), 0);
+    }
+
+    #[test]
+    fn unfold_bookkeeping_does_not_restart_the_expiry_deadline() {
+        let start = Instant::now();
+        let parked = window(1, 2, 3);
+        let mut expiry = ParkedExpiry::new();
+        expiry.observe(start, &[parked]);
+        expiry.mark_unfold_attempted(parked);
+        expiry.observe(start + Duration::from_secs(60), &[parked]);
+        assert_eq!(expiry.take_still_parked(), 1);
+
+        assert_eq!(
+            expiry.due(start + DEADLINE, DEADLINE),
+            [DueProcess {
+                pid: 2,
+                created: 3,
+                windows: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn unfold_bookkeeping_is_bounded_to_sixteen_exact_windows() {
+        let start = Instant::now();
+        let windows: Vec<_> = (1..=20)
+            .map(|hwnd| window(hwnd, hwnd as u32, hwnd))
+            .collect();
+        let mut expiry = ParkedExpiry::new();
+        expiry.observe(start, &windows);
+
+        let candidates = expiry.unfold_candidates();
+        assert_eq!(candidates.len(), usize::from(MAX_PARKED_PROMPTS));
+        for candidate in candidates {
+            expiry.mark_unfold_attempted(candidate);
+        }
+        expiry.mark_unfold_attempted(window(20, 20, 20));
+        assert_eq!(
+            expiry.unfold_attempts.len(),
+            usize::from(MAX_PARKED_PROMPTS)
+        );
+        assert!(expiry.unfold_candidates().is_empty());
     }
 
     #[test]

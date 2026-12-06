@@ -8,7 +8,7 @@
 use crate::{
     ProbeSupervisorError, WatchEvent,
     management_protocol::{WatcherHealth, WatcherRefusal},
-    probe_supervisor::{WatchLifecycle, WatchObservation},
+    probe_supervisor::{ParkedNote, WatchLifecycle, WatchObservation},
 };
 use std::{
     collections::VecDeque,
@@ -250,6 +250,17 @@ impl WatchMachine {
                     reason,
                 }))
             }
+            HelperMessage::ParkedUnfolded { count } => {
+                if !(1..=MAX_PARKED_PROMPTS).contains(&count) {
+                    return Err(MessageError::Protocol);
+                }
+                self.enqueue(WatchObservation::Parked(ParkedNote::Unfolded { count }))
+            }
+            HelperMessage::ParkedUnfoldFailed { reason } => {
+                self.enqueue(WatchObservation::Parked(ParkedNote::UnfoldFailed {
+                    reason,
+                }))
+            }
         }?;
         self.last_message = self.last_message.max(now);
         self.failures = 0;
@@ -439,7 +450,7 @@ mod tests {
     use super::*;
     use windows_prompt_probe::{
         LabelKind, ProbeCounts, ProbeReport, PromptContentObservation, PromptLabel,
-        supervision::{GoneReason, ParkedCloseFailure, RefusalReason},
+        supervision::{GoneReason, ParkedCloseFailure, ParkedUnfoldFailure, RefusalReason},
     };
 
     fn target(sequence: u32) -> TargetIdentity {
@@ -582,6 +593,52 @@ mod tests {
         assert!(machine.heartbeat_expired(failure_at + Duration::from_secs(15)));
         assert_eq!(machine.last_sequence, 0);
         assert!(machine.tracked.is_none());
+    }
+
+    #[test]
+    fn parked_unfold_notes_refresh_liveness_without_becoming_watch_events() {
+        let began = Instant::now();
+        let mut machine = running_machine(began);
+        let unfolded_at = began + Duration::from_secs(14);
+        machine
+            .ingest(HelperMessage::ParkedUnfolded { count: 2 }, 4, unfolded_at)
+            .unwrap();
+        let failure_at = unfolded_at + Duration::from_secs(14);
+        machine
+            .ingest(
+                HelperMessage::ParkedUnfoldFailed {
+                    reason: ParkedUnfoldFailure::PostFailed,
+                },
+                4,
+                failure_at,
+            )
+            .unwrap();
+        assert_eq!(
+            machine.drain(),
+            vec![
+                WatchObservation::Parked(ParkedNote::Unfolded { count: 2 }),
+                WatchObservation::Parked(ParkedNote::UnfoldFailed {
+                    reason: ParkedUnfoldFailure::PostFailed,
+                }),
+            ]
+        );
+        assert!(!machine.heartbeat_expired(failure_at + Duration::from_secs(14)));
+        assert!(machine.heartbeat_expired(failure_at + Duration::from_secs(15)));
+        assert_eq!(machine.last_sequence, 0);
+        assert!(machine.tracked.is_none());
+    }
+
+    #[test]
+    fn parked_unfolded_rejects_zero_and_values_over_the_census_bound() {
+        let now = Instant::now();
+        for count in [0, MAX_PARKED_PROMPTS + 1] {
+            let mut machine = running_machine(now);
+            assert_eq!(
+                machine.ingest(HelperMessage::ParkedUnfolded { count }, 4, now),
+                Err(MessageError::Protocol)
+            );
+            assert!(machine.drain().is_empty());
+        }
     }
 
     #[test]

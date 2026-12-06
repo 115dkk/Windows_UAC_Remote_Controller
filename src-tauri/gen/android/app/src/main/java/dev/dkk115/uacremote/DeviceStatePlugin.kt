@@ -56,7 +56,8 @@ class DeviceStatePlugin(activity: Activity) : Plugin(activity) {
         actualWebViewCreated(activity, webView)
     }
 
-    override fun onResume() {
+    // Tauri 2.13 calls this immediately before the deprecated no-argument form.
+    override fun onResume(activity: AppCompatActivity) {
         if (Looper.myLooper() == Looper.getMainLooper()) commands?.onResume()
     }
 

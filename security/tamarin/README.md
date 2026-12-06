@@ -485,6 +485,31 @@ authorization, phone decisions, the parked notice and lease renewal are
 unchanged. No theorem, rule, canary or expected verdict changed; CI must still
 run the current-source proofs.
 
+### Parked prompt unfold source binding review (2026-12-06)
+
+ADR 0056 changed `watch.rs` and `watch_transition.rs`.
+
+In `watch.rs`, under the `DenyAfterDeadline` policy, the helper posts
+consent.exe's own restore command (`WM_SYSCOMMAND` with `SC_RESTORE`) once to
+each parked window it newly counts. It does so on a worker thread assigned to
+the user's input desktop, after rechecking the window's exact class, its owning
+thread and process, and that process's image, architecture, session, creation
+time and liveness on a handle opened with query and synchronize rights only. A
+window it posted to is not counted as parked in that cycle. A window still
+counted at a later census is reported once and is then counted, notified and
+denied at the deadline as before. Under `KeepWaiting`, or before a policy
+arrives, nothing new happens.
+
+`watch_transition.rs` passes two new helper messages, `ParkedUnfolded` and
+`ParkedUnfoldFailed`, through unchanged; the service records them only as
+public diagnostics. The parked count, its deduplication, the tracked
+secure-desktop target, settling and heartbeat are unchanged.
+
+The restore command approves nothing. It lets consent.exe show its prompt on
+the secure desktop, where the existing Winlogon census, request binding, phone
+decision and lease apply unchanged. No theorem, rule, canary or expected
+verdict changed; CI must still run the current-source proofs.
+
 ### Ordinary serial witness candidates for ROOT review
 
 These are candidate rule sequences, **not executed/proved traces**. They require no interleaving that the actual exclusive PC owner forbids. `Capture(d)` means `CaptureEligibleDevice` for that current device; `Auth(d)`/`Sign(d)` mean the exact-binding authentication/signing rules. The binding and signatures are public after their Out rules, so the attacker can relay or replay them.

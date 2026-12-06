@@ -140,14 +140,25 @@ pub enum HelperMessage {
     ParkedCloseFailed {
         reason: ParkedCloseFailure,
     },
+    /// `count` parked windows (1..=MAX_PARKED_PROMPTS) were sent consent.exe's
+    /// restore command after their identity was rechecked (ADR 0056). Success is
+    /// shown only by a later secure-desktop [`HelperMessage::Appeared`].
+    ParkedUnfolded {
+        count: u8,
+    },
+    /// One attempt to send a parked window consent.exe's restore command failed.
+    ParkedUnfoldFailed {
+        reason: ParkedUnfoldFailure,
+    },
 }
 
 /// The service's choice for prompts parked on the taskbar. A helper that has
 /// not received a `ServiceMessage::ParkedPolicy` behaves as `KeepWaiting`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParkedPolicy {
-    /// End the owning consent.exe as a denial once every parked window it owns
-    /// has been counted for at least [`PARKED_DEADLINE`].
+    /// First send every newly counted parked window consent.exe's restore command
+    /// once. If windows stay counted for [`PARKED_DEADLINE`], end their owning
+    /// consent.exe as a denial.
     DenyAfterDeadline,
     /// Leave parked prompts until someone clicks them at the PC.
     KeepWaiting,
@@ -165,6 +176,18 @@ pub enum ParkedCloseFailure {
     TerminateFailed,
     /// The process was still running when the bounded exit wait ended.
     StillRunning,
+}
+
+/// Why sending a parked window consent.exe's restore command failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkedUnfoldFailure {
+    /// The window owner, class, image, session, architecture or creation time no
+    /// longer matched, or the owning process had exited, so nothing was posted.
+    IdentityChanged,
+    /// PostMessageW returned an error.
+    PostFailed,
+    /// The same window was still counted at a later census after the post.
+    StillParked,
 }
 impl fmt::Debug for HelperMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -198,6 +221,14 @@ impl fmt::Debug for HelperMessage {
                 .finish(),
             Self::ParkedCloseFailed { reason } => formatter
                 .debug_struct("ParkedCloseFailed")
+                .field("reason", reason)
+                .finish(),
+            Self::ParkedUnfolded { count } => formatter
+                .debug_struct("ParkedUnfolded")
+                .field("count", count)
+                .finish(),
+            Self::ParkedUnfoldFailed { reason } => formatter
+                .debug_struct("ParkedUnfoldFailed")
                 .field("reason", reason)
                 .finish(),
         }
@@ -292,6 +323,17 @@ impl HelperMessage {
                 payload.push(parked_close_failure_tag(*reason));
                 7
             }
+            Self::ParkedUnfolded { count } => {
+                if *count == 0 || *count > MAX_PARKED_PROMPTS {
+                    return Err(ReportProtocolError);
+                }
+                payload.push(*count);
+                8
+            }
+            Self::ParkedUnfoldFailed { reason } => {
+                payload.push(parked_unfold_failure_tag(*reason));
+                9
+            }
         };
         frame(HELPER_MESSAGE_MAGIC, tag, &payload)
     }
@@ -335,6 +377,12 @@ impl HelperMessage {
             }
             7 if payload.len() == 1 => Ok(Self::ParkedCloseFailed {
                 reason: decode_parked_close_failure(payload[0])?,
+            }),
+            8 if payload.len() == 1 && (1..=MAX_PARKED_PROMPTS).contains(&payload[0]) => {
+                Ok(Self::ParkedUnfolded { count: payload[0] })
+            }
+            9 if payload.len() == 1 => Ok(Self::ParkedUnfoldFailed {
+                reason: decode_parked_unfold_failure(payload[0])?,
             }),
             _ => Err(ReportProtocolError),
         }
@@ -492,6 +540,21 @@ fn decode_parked_close_failure(value: u8) -> Result<ParkedCloseFailure, ReportPr
         2 => Ok(ParkedCloseFailure::IdentityChanged),
         3 => Ok(ParkedCloseFailure::TerminateFailed),
         4 => Ok(ParkedCloseFailure::StillRunning),
+        _ => Err(ReportProtocolError),
+    }
+}
+fn parked_unfold_failure_tag(reason: ParkedUnfoldFailure) -> u8 {
+    match reason {
+        ParkedUnfoldFailure::IdentityChanged => 1,
+        ParkedUnfoldFailure::PostFailed => 2,
+        ParkedUnfoldFailure::StillParked => 3,
+    }
+}
+fn decode_parked_unfold_failure(value: u8) -> Result<ParkedUnfoldFailure, ReportProtocolError> {
+    match value {
+        1 => Ok(ParkedUnfoldFailure::IdentityChanged),
+        2 => Ok(ParkedUnfoldFailure::PostFailed),
+        3 => Ok(ParkedUnfoldFailure::StillParked),
         _ => Err(ReportProtocolError),
     }
 }
@@ -1331,6 +1394,16 @@ mod tests {
             HelperMessage::ParkedCloseFailed {
                 reason: ParkedCloseFailure::StillRunning,
             },
+            HelperMessage::ParkedUnfolded { count: 2 },
+            HelperMessage::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailure::IdentityChanged,
+            },
+            HelperMessage::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailure::PostFailed,
+            },
+            HelperMessage::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailure::StillParked,
+            },
         ];
         for message in messages {
             assert!(message.fits_watch_frame());
@@ -1420,6 +1493,25 @@ mod tests {
             assert!(HelperMessage::from_wire(&wire).is_err());
         }
 
+        for count in [0, MAX_PARKED_PROMPTS + 1] {
+            assert!(HelperMessage::ParkedUnfolded { count }.to_wire().is_err());
+            let mut wire = HelperMessage::ParkedUnfolded { count: 1 }
+                .to_wire()
+                .unwrap();
+            wire[WATCH_HEADER_BYTES] = count;
+            assert!(HelperMessage::from_wire(&wire).is_err());
+        }
+
+        for reason in [0, 4] {
+            let mut wire = HelperMessage::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailure::IdentityChanged,
+            }
+            .to_wire()
+            .unwrap();
+            wire[WATCH_HEADER_BYTES] = reason;
+            assert!(HelperMessage::from_wire(&wire).is_err());
+        }
+
         for policy in [0, 3] {
             let mut wire = ServiceMessage::ParkedPolicy {
                 policy: ParkedPolicy::KeepWaiting,
@@ -1435,6 +1527,10 @@ mod tests {
             assert!(HelperMessage::from_wire(&expired).is_err());
             let failed = frame(HELPER_MESSAGE_MAGIC, 7, payload).unwrap();
             assert!(HelperMessage::from_wire(&failed).is_err());
+            let unfolded = frame(HELPER_MESSAGE_MAGIC, 8, payload).unwrap();
+            assert!(HelperMessage::from_wire(&unfolded).is_err());
+            let unfold_failed = frame(HELPER_MESSAGE_MAGIC, 9, payload).unwrap();
+            assert!(HelperMessage::from_wire(&unfold_failed).is_err());
             let policy = frame(SERVICE_MESSAGE_MAGIC, 3, payload).unwrap();
             assert!(ServiceMessage::from_wire(&policy).is_err());
         }

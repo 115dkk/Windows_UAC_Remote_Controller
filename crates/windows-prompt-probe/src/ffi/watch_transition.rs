@@ -6,7 +6,8 @@ use crate::{
     ProbeFailure, ProbeReport,
     settle::{SettleGate, Settled},
     supervision::{
-        ApplyOutcome, GoneReason, HelperMessage, ParkedCloseFailure, RefusalReason, TargetIdentity,
+        ApplyOutcome, GoneReason, HelperMessage, ParkedCloseFailure, ParkedUnfoldFailure,
+        RefusalReason, TargetIdentity,
     },
 };
 use std::time::{Duration, Instant};
@@ -123,6 +124,12 @@ pub(super) enum Observation {
     },
     ParkedCloseFailed {
         reason: ParkedCloseFailure,
+    },
+    ParkedUnfolded {
+        count: u8,
+    },
+    ParkedUnfoldFailed {
+        reason: ParkedUnfoldFailure,
     },
     Applied {
         target: TargetIdentity,
@@ -295,6 +302,12 @@ impl WatchState {
             }
             Observation::ParkedCloseFailed { reason } => {
                 messages.push(HelperMessage::ParkedCloseFailed { reason });
+            }
+            Observation::ParkedUnfolded { count } => {
+                messages.push(HelperMessage::ParkedUnfolded { count });
+            }
+            Observation::ParkedUnfoldFailed { reason } => {
+                messages.push(HelperMessage::ParkedUnfoldFailed { reason });
             }
             Observation::Applied { target, outcome } => {
                 messages.push(HelperMessage::Applied { target, outcome });
@@ -912,6 +925,41 @@ mod tests {
             messages,
             [HelperMessage::ParkedCloseFailed {
                 reason: ParkedCloseFailure::IdentityChanged,
+            }]
+        );
+        assert_eq!(
+            state.tracked().map(|tracked| tracked.identity),
+            Some(target(1))
+        );
+        assert!(!state.cycle_plan(now).heartbeat_due);
+    }
+
+    #[test]
+    fn parked_unfold_observations_publish_directly_without_changing_tracked_state() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        let (state, messages) = step(
+            published(start),
+            now,
+            Observation::ParkedUnfolded { count: 2 },
+        );
+        assert_eq!(messages, [HelperMessage::ParkedUnfolded { count: 2 }]);
+        assert_eq!(
+            state.tracked().map(|tracked| tracked.identity),
+            Some(target(1))
+        );
+
+        let (state, messages) = step(
+            state,
+            now,
+            Observation::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailure::PostFailed,
+            },
+        );
+        assert_eq!(
+            messages,
+            [HelperMessage::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailure::PostFailed,
             }]
         );
         assert_eq!(

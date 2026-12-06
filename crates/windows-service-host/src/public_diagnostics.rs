@@ -9,7 +9,7 @@ use std::{
     fs::File,
     io::{self, Seek, SeekFrom, Write},
 };
-use windows_prompt_probe::supervision::{ParkedCloseFailure, RefusalReason};
+use windows_prompt_probe::supervision::{ParkedCloseFailure, ParkedUnfoldFailure, RefusalReason};
 
 pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 1024;
@@ -59,6 +59,12 @@ pub(crate) enum Event {
     },
     ParkedCloseFailed {
         reason: ParkedCloseFailureReason,
+    },
+    ParkedUnfolded {
+        count: u8,
+    },
+    ParkedUnfoldFailed {
+        reason: ParkedUnfoldFailureReason,
     },
     // An optional setting read at this fixed startup stage was unusable; the
     // service kept running with that setting's default.
@@ -454,6 +460,23 @@ impl From<ParkedCloseFailure> for ParkedCloseFailureReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ParkedUnfoldFailureReason {
+    IdentityChanged,
+    PostFailed,
+    StillParked,
+}
+impl From<ParkedUnfoldFailure> for ParkedUnfoldFailureReason {
+    fn from(reason: ParkedUnfoldFailure) -> Self {
+        match reason {
+            ParkedUnfoldFailure::IdentityChanged => Self::IdentityChanged,
+            ParkedUnfoldFailure::PostFailed => Self::PostFailed,
+            ParkedUnfoldFailure::StillParked => Self::StillParked,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PromptRefusal {
@@ -646,6 +669,10 @@ mod tests {
             Event::ParkedCloseFailed {
                 reason: ParkedCloseFailureReason::StillRunning,
             },
+            Event::ParkedUnfolded { count: u8::MAX },
+            Event::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailureReason::IdentityChanged,
+            },
             Event::ConfigurationIgnored { stage: u8::MAX },
             Event::RelayListenerChanged {
                 fault: Some(crate::management_protocol::ListenerFault::InUse {
@@ -707,6 +734,8 @@ mod tests {
             Event::StartupGuard { .. } => "startup_guard",
             Event::PromptRefused { .. } => "prompt_refused",
             Event::ParkedCloseFailed { .. } => "parked_close_failed",
+            Event::ParkedUnfolded { .. } => "parked_unfolded",
+            Event::ParkedUnfoldFailed { .. } => "parked_unfold_failed",
             Event::ConfigurationIgnored { .. } => "configuration_ignored",
             Event::RelayListenerChanged { .. } => "relay_listener_changed",
             Event::RelayAbuse { .. } => "relay_abuse",
@@ -724,7 +753,7 @@ mod tests {
     #[test]
     fn every_event_variant_fits_the_record_limit_at_maximum_width() {
         let events = maximum_events();
-        assert_eq!(events.len(), 20);
+        assert_eq!(events.len(), 22);
         let mut kinds = std::collections::BTreeSet::new();
         for event in events {
             let kind = event_kind(&event);
@@ -817,6 +846,10 @@ mod tests {
             },
             Event::ParkedCloseFailed {
                 reason: ParkedCloseFailureReason::IdentityChanged,
+            },
+            Event::ParkedUnfolded { count: 2 },
+            Event::ParkedUnfoldFailed {
+                reason: ParkedUnfoldFailureReason::PostFailed,
             },
             Event::ConfigurationIgnored { stage: 8 },
             Event::RelayListenerChanged {
@@ -1237,6 +1270,42 @@ mod tests {
                     "unix_millis": 123,
                     "pid": 7,
                     "kind": "parked_close_failed",
+                    "reason": name,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn parked_unfold_events_have_the_fixed_public_schema() {
+        assert_eq!(
+            serde_json::to_value(row(Event::ParkedUnfolded { count: 2 })).unwrap(),
+            serde_json::json!({
+                "schema": 1,
+                "version": "test",
+                "unix_millis": 123,
+                "pid": 7,
+                "kind": "parked_unfolded",
+                "count": 2,
+            })
+        );
+
+        for (reason, name) in [
+            (ParkedUnfoldFailure::IdentityChanged, "identity_changed"),
+            (ParkedUnfoldFailure::PostFailed, "post_failed"),
+            (ParkedUnfoldFailure::StillParked, "still_parked"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(row(Event::ParkedUnfoldFailed {
+                    reason: reason.into(),
+                }))
+                .unwrap(),
+                serde_json::json!({
+                    "schema": 1,
+                    "version": "test",
+                    "unix_millis": 123,
+                    "pid": 7,
+                    "kind": "parked_unfold_failed",
                     "reason": name,
                 })
             );

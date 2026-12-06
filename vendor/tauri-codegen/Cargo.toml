@@ -10,10 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.77.2"
+edition = "2024"
+rust-version = "1.92"
 name = "tauri-codegen"
-version = "2.6.3"
+version = "2.8.0"
 authors = ["Tauri Programme within The Commons Conservancy"]
 build = false
 exclude = [
@@ -43,28 +43,29 @@ compression = [
 config-json5 = ["tauri-utils/config-json5"]
 config-toml = ["tauri-utils/config-toml"]
 isolation = ["tauri-utils/isolation"]
+url-pattern = ["tauri-utils/url-pattern"]
 
 [lib]
 name = "tauri_codegen"
 path = "src/lib.rs"
 
 [dependencies.base64]
-version = "0.22"
+version = "0.23"
 
 [dependencies.brotli]
-version = "8"
+version = "9"
 features = ["std"]
 optional = true
 default-features = false
 
 [dependencies.ico]
-version = "0.5"
+version = "0.6"
 
 [dependencies.json-patch]
-version = "3"
+version = "5"
 
 [dependencies.png]
-version = "0.17"
+version = "0.18"
 
 [dependencies.proc-macro2]
 version = "1"
@@ -75,27 +76,20 @@ version = "1"
 [dependencies.semver]
 version = "1"
 
-[dependencies.serde]
-version = "1"
-features = ["derive"]
-
 [dependencies.serde_json]
 version = "1"
 
 [dependencies.sha2]
-version = "0.10"
+version = "0.11"
 
 [dependencies.syn]
 version = "2"
 
 [dependencies.tauri-utils]
-version = "2.9.3"
+version = "~2.11.0"
 features = ["build-2"]
 
 [dependencies.thiserror]
-version = "2"
-
-[dependencies.url]
 version = "2"
 
 [dependencies.uuid]
@@ -108,9 +102,11 @@ version = "2"
 [target.'cfg(target_os = "macos")'.dependencies.plist]
 version = "1"
 
-[target.'cfg(target_os = "macos")'.dependencies.time]
-version = "0.3"
-features = [
-    "parsing",
-    "formatting",
-]
+[lints.cargo]
+unused_dependencies = "deny"
+
+[lints.clippy]
+assigning_clones = "warn"
+collapsible_if = "allow"
+or_fun_call = "warn"
+redundant_clone = "warn"

@@ -98,7 +98,7 @@ jobs:
         shell: powershell
         run: ./tools/prepare-pairing-e2e.ps1 -CompileOnly
       - name: Check private fixture lifecycle and closed diagnostics
-        run: node --test tools/ci-private-child.test.mjs tools/ci-fixture-diagnostics.test.mjs tools/windows-ci-powershell.test.mjs tools/ci-operator-process.test.mjs tools/windows-uac-cancel-verdict.test.mjs
+        run: node --test tools/ci-private-child.test.mjs tools/ci-fixture-diagnostics.test.mjs tools/windows-ci-powershell.test.mjs tools/ci-operator-process.test.mjs tools/windows-uac-cancel-verdict.test.mjs tools/windows-uac-parked-verdict.test.mjs
       - name: Restore compilation inputs for the lab profile only
         id: lab-compile-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5, Node24
@@ -376,9 +376,10 @@ jobs:
           $verdict | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Get-Process | Where-Object { $_.Name -in 'consent', 'cmd', 'powershell', 'uac-service', 'uac-prompt-probe' } | Select-Object Id, Name, SessionId, StartTime | Format-Table -AutoSize | Out-String | Set-Content -Path "$env:LAB_EVIDENCE/processes-after-probe.txt"
           # ADR 0055: the service ends an expired parked prompt by terminating its consent.exe with ERROR_CANCELLED.
-          # This runner cannot park a prompt (ADR 0051), so the same termination dismisses this secure-desktop
-          # prompt to show what AppInfo makes of it: the requester is not elevated, consent.exe exits with the
-          # given code, and the next request still reaches the watcher instead of queueing behind a dead prompt.
+          # This request passes no window from a requester that may take the foreground, so it never parks (ADR 0056).
+          # The same termination dismisses this secure-desktop prompt to show what AppInfo makes of it: the requester
+          # is not elevated, consent.exe exits with the given code, and the next request still reaches the watcher
+          # instead of queueing behind a dead prompt.
           $cancelResult = @(& "$env:GITHUB_WORKSPACE/tools/windows-uac-consent-cancel.ps1")
           $cancelResult | Tee-Object -FilePath "$env:LAB_EVIDENCE/consent-cancel.txt"
           for ($i = 0; $i -lt 20; $i++) {
@@ -418,6 +419,18 @@ jobs:
           $cancelVerdict | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           # Leave no prompt behind for later steps.
           Get-Process -Name consent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          # ADR 0056: park a real prompt on the taskbar ('keep' must leave it parked) and check that the helper
+          # unfolds it onto the secure desktop under the default setting. The lab ends both prompts with 1223.
+          $diagnostics = Join-Path $env:ProgramData 'UACRemoteController-Logs\diagnostics.jsonl'
+          try {
+            & "$env:GITHUB_WORKSPACE/tools/windows-uac-parked-unfold.ps1" -ServiceExe $exe -JournalPath $journal -DiagnosticsPath $diagnostics -WorkDir $publicDir -Evidence $env:LAB_EVIDENCE
+          } catch {
+            Write-Output "parked rounds stopped: $($_.Exception.Message)"
+          }
+          Get-Process -Name consent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $parkedVerdict = @(& "$env:GITHUB_WORKSPACE/tools/windows-uac-parked-verdict.ps1" -EvidencePath "$env:LAB_EVIDENCE/parked-unfold.json")
+          if ($parkedVerdict.Count -ne 2 -or $parkedVerdict[0] -notmatch '^parked_reproduced=(true|false)$' -or $parkedVerdict[1] -notmatch '^parked_unfold_verified=(true|false)$') { throw "Unexpected parked verdict: $($parkedVerdict -join ' ')" }
+          $parkedVerdict | ForEach-Object { Write-Output $_; $_ | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8 }
           exit 0
       - name: Collect service data, journal and diagnostics (read-only copies)
         if: ${{ always() }}
@@ -446,11 +459,11 @@ jobs:
           if (Test-Path -LiteralPath $exe) { & $exe stop | Set-Content -Path "$env:LAB_EVIDENCE/stop.json"; & $exe status | Set-Content -Path "$env:LAB_EVIDENCE/status-final.json" }
           sc.exe stop UacRemoteController | Out-Null
           exit 0
-      - name: Fail the job unless the product reached Running, the watcher observed the consent prompt and ending consent.exe denied it
-        if: ${{ always() && (steps.start.outputs.product_running != 'true' || steps.probe.outputs.probe_observed != 'true' || steps.probe.outputs.cancel_verified != 'true') }}
+      - name: Fail the job unless the product reached Running, the watcher observed the consent prompt, ending consent.exe denied it and the helper unfolded a parked prompt
+        if: ${{ always() && (steps.start.outputs.product_running != 'true' || steps.probe.outputs.probe_observed != 'true' || steps.probe.outputs.cancel_verified != 'true' || steps.probe.outputs.parked_unfold_verified != 'true') }}
         shell: pwsh
         run: |
-          Write-Output "product_running=${{ steps.start.outputs.product_running }} probe_observed=${{ steps.probe.outputs.probe_observed }} cancel_verified=${{ steps.probe.outputs.cancel_verified }} experiment_running=${{ steps.experiment.outputs.running }}"
+          Write-Output "product_running=${{ steps.start.outputs.product_running }} probe_observed=${{ steps.probe.outputs.probe_observed }} cancel_verified=${{ steps.probe.outputs.cancel_verified }} parked_reproduced=${{ steps.probe.outputs.parked_reproduced }} parked_unfold_verified=${{ steps.probe.outputs.parked_unfold_verified }} experiment_running=${{ steps.experiment.outputs.running }}"
           exit 1
       - name: Retain the lab evidence
         if: ${{ always() }}

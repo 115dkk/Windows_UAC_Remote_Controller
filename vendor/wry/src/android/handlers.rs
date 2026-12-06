@@ -4,16 +4,16 @@
 //! before invocation; erased non-Sync Fn values remain mutex-serialized.
 use super::{
   ActivityId, AndroidActivityOrigin, AndroidWebviewOrigin, CreateWebViewAttributes, UnsafeIpc,
-  UnsafeOnPageLoadHandler, UnsafeRequestHandler, UnsafeTitleHandler, UnsafeUrlLoadingOverride,
+  UnsafeOnPageLoadHandler, UnsafePermissionHandler, UnsafeRequestHandler, UnsafeTitleHandler,
+  UnsafeUrlLoadingOverride,
   WebviewId,
 };
 use crate::{Error, Result};
-use once_cell::sync::Lazy;
 use std::{
   collections::HashMap,
   sync::{
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
   },
 };
 
@@ -55,7 +55,8 @@ pub(crate) struct HandlerSet {
   pub title: Option<Mutex<UnsafeTitleHandler>>,
   pub navigation: Option<Mutex<UnsafeUrlLoadingOverride>>,
   pub load: Option<Mutex<UnsafeOnPageLoadHandler>>,
-  pub asset_loader: bool,
+  pub permission: Option<Mutex<UnsafePermissionHandler>>,
+  pub custom_protocol_hosts: Vec<String>,
   pub asset_domain: Option<String>,
 }
 #[derive(Clone)]
@@ -68,7 +69,7 @@ struct Registry {
   entries: HashMap<WebviewId, RegisteredHandlers>,
   definitions: HashMap<ActivityId, CreateWebViewAttributes>,
 }
-static REGISTRY: Lazy<Mutex<Registry>> = Lazy::new(Default::default);
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 
 impl Registry {
   fn remove_owned(
