@@ -100,6 +100,9 @@ interface WorkTicket {
   readonly visibility: number;
 }
 
+/** `setting` is a read of a value the snapshot does not carry. */
+type WorkKind = 'read' | 'details' | 'command' | 'setting';
+
 /** One renderer owns admission ordering and response publication. Commands
  * reserve the next turn ahead of details; refreshes are coalesced by the hook.
  * The actual bridge promise holds admission even if its UI read times out. */
@@ -109,9 +112,9 @@ class ControllerWork {
   visibility = 0;
   command: WorkTicket | null = null;
   read: { owner: ControllerBridge; promise: Promise<AppSnapshot> } | null = null;
-  private readonly active = new Set<{ kind: 'read' | 'details' | 'command' }>();
+  private readonly active = new Set<{ kind: WorkKind }>();
   private admissionOwner: ControllerBridge | null = null;
-  private readonly queued: { ticket: WorkTicket; kind: 'read' | 'details' | 'command'; start: () => void; reject: (failure: unknown) => void }[] = [];
+  private readonly queued: { ticket: WorkTicket; kind: WorkKind; start: () => void; reject: (failure: unknown) => void }[] = [];
 
   settled: () => void = () => undefined;
 
@@ -160,13 +163,16 @@ class ControllerWork {
     this.settled();
   }
 
-  call<T>(ticket: WorkTicket, kind: 'read' | 'details' | 'command', action: () => Promise<T>): Promise<T> {
+  call<T>(ticket: WorkTicket, kind: WorkKind, action: () => Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       this.queued.push({ ticket, kind, reject, start: () => {
         const active = { kind };
         this.active.add(active);
         const run = async () => {
-          if (!this.current(ticket) || (kind === 'details' && !this.visible(ticket))) throw new Error('superseded');
+          // A setting read stays valid across a newer command: it starts after
+          // that command and reads what the owner holds then.
+          const live = kind === 'setting' ? this.owner === ticket.owner : this.current(ticket);
+          if (!live || (kind === 'details' && !this.visible(ticket))) throw new Error('superseded');
           const answer = await action();
           if (kind === 'details' && !this.visible(ticket)) throw new Error('superseded');
           return answer;
@@ -374,6 +380,21 @@ export function useController(bridge: ControllerBridge) {
   const readDetails = useCallback(async (requestId: string): Promise<RequestDetailsView> => {
     const ticket = work.current.ticket(bridge);
     return work.current.call(ticket, 'details', () => bridge.requestDetails(requestId));
+  }, [bridge, work]);
+
+  /** The parked-prompt setting is not part of the snapshot, but its read takes
+   * the same single native admission. Called beside this queue, it met the
+   * periodic read or the save and came back app_busy, so it waits its turn.
+   * Null when the read fails, the bridge has no such read or the bridge was
+   * replaced. */
+  const readParkedPromptHandling = useCallback(async (): Promise<ParkedPromptHandling | null> => {
+    if (!bridge.queryParkedPromptHandling) return null;
+    const ticket = work.current.ticket(bridge);
+    try {
+      return await work.current.call(ticket, 'setting', () => bridge.queryParkedPromptHandling!());
+    } catch {
+      return null;
+    }
   }, [bridge, work]);
 
   const run = useCallback(async (command: ClientCommand): Promise<AppSnapshot | null> => {
@@ -698,5 +719,5 @@ export function useController(bridge: ControllerBridge) {
     };
   }, [bridge, dismissScannerReturnFocus, publish, refresh, work]);
 
-  return { ...(state.owner === bridge ? state : emptyState(bridge)), refresh, run, readDetails, dismissScannerReturnFocus };
+  return { ...(state.owner === bridge ? state : emptyState(bridge)), refresh, run, readDetails, readParkedPromptHandling, dismissScannerReturnFocus };
 }

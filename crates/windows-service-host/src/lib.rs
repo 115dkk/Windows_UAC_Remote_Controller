@@ -454,6 +454,53 @@ fn management_exchange(
     management_exchange_with_timeout(request, std::time::Duration::from_secs(30))
 }
 
+/// The service's management listener takes one connection, and only after
+/// that connection closes and the service loop drains it does a new pipe
+/// instance exist (`peer_runtime::management`). A client gets exactly one
+/// connect attempt, so an exchange that starts too soon after the previous one
+/// finds no instance, and the app then shows the device list as unavailable.
+/// That happened to the snapshot read right after the parked-prompt read and
+/// right after the elevated helper's change (1.16.1 on the owner's PC). Each
+/// exchange from this process therefore starts this long after the last one
+/// it knows of, which is also the margin the optional queries already sleep.
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
+const MANAGEMENT_REARM_GAP: std::time::Duration = std::time::Duration::from_millis(350);
+
+#[cfg(windows)]
+static LAST_MANAGEMENT_EXCHANGE: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// How long to wait before the next exchange, given when the last one ended.
+#[cfg(any(all(windows, target_pointer_width = "64"), test))]
+fn management_rearm_wait(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    last.map_or(std::time::Duration::ZERO, |last| {
+        (last + MANAGEMENT_REARM_GAP).saturating_duration_since(now)
+    })
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn wait_for_management_rearm() {
+    let last = *LAST_MANAGEMENT_EXCHANGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wait = management_rearm_wait(last, std::time::Instant::now());
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
+/// Records that a management connection from this process, or from the
+/// elevated helper it waited for, has just ended.
+#[cfg(windows)]
+fn note_management_exchange_ended() {
+    *LAST_MANAGEMENT_EXCHANGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+}
+
 #[cfg(all(windows, target_pointer_width = "64"))]
 fn management_exchange_with_timeout(
     request: management_protocol::ManagementRequest,
@@ -466,10 +513,14 @@ fn management_exchange_with_timeout(
     let _diagnostic_scope = lab_client_notes::begin();
     let wire = management_protocol::encode_request(&request)
         .map_err(|_| ServiceError::InvalidArguments)?;
+    wait_for_management_rearm();
     let start = Instant::now();
     let deadline = start + timeout;
-    let mut client = PairingClient::connect_management(start, deadline)
-        .map_err(|error| management_client_error_at("connect", error))?;
+    let connected = PairingClient::connect_management(start, deadline);
+    if connected.is_err() {
+        note_management_exchange_ended();
+    }
+    let mut client = connected.map_err(|error| management_client_error_at("connect", error))?;
     let exchange = (|| {
         client
             .begin_write(&wire)
@@ -523,6 +574,7 @@ fn management_exchange_with_timeout(
             Err(error) => break Err(management_client_error_at("cleanup", error)),
         }
     };
+    note_management_exchange_ended();
     #[cfg(feature = "lab-client-diagnostics")]
     if cleanup.is_ok() {
         lab_client_notes::success(lab_client_notes::Stage::ExchangeCleanup);
@@ -623,7 +675,11 @@ pub fn request_elevated_control_from_ui(
 ) -> Result<ControlOutcome, ServiceError> {
     #[cfg(windows)]
     {
-        ffi::request_elevated_control(intent)
+        // The elevated helper made its own management connection, if any,
+        // before it exited; the app's next read waits for the listener too.
+        let outcome = ffi::request_elevated_control(intent);
+        note_management_exchange_ended();
+        outcome
     }
     #[cfg(not(windows))]
     {
@@ -707,5 +763,39 @@ pub fn dispatch_service() -> Result<(), ServiceError> {
     #[cfg(not(windows))]
     {
         Err(ServiceError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(test)]
+mod management_rearm_tests {
+    use super::{MANAGEMENT_REARM_GAP, management_rearm_wait};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_first_exchange_does_not_wait() {
+        assert_eq!(management_rearm_wait(None, Instant::now()), Duration::ZERO);
+    }
+
+    #[test]
+    fn an_exchange_right_after_another_waits_out_the_rest_of_the_gap() {
+        let ended = Instant::now();
+        let now = ended + Duration::from_millis(100);
+        assert_eq!(
+            management_rearm_wait(Some(ended), now),
+            MANAGEMENT_REARM_GAP - Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn an_exchange_after_the_gap_does_not_wait() {
+        let ended = Instant::now();
+        assert_eq!(
+            management_rearm_wait(Some(ended), ended + MANAGEMENT_REARM_GAP),
+            Duration::ZERO
+        );
+        assert_eq!(
+            management_rearm_wait(Some(ended), ended + Duration::from_secs(5)),
+            Duration::ZERO
+        );
     }
 }
