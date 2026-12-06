@@ -739,7 +739,9 @@ impl InnerWebView {
           Ok(request) => ipc_handler(request),
           Err(_error) => {
             #[cfg(feature = "tracing")]
-            tracing::warn!("WebView received invalid IPC request: {_error}")
+            {
+              tracing::warn!("WebView received invalid IPC request: {_error}")
+            }
           }
         }
       }

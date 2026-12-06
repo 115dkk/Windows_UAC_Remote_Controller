@@ -99,6 +99,8 @@ fixes are retained once, with the stronger original-generation checks.
   more optional tracing calls in `src/webview2/mod.rs` (the invalid-IPC warning
   and the failed-eval error); the pinned analyzer reported both as unresolved
   macros, so each now sits in a block under the same `#[cfg(feature = "tracing")]`.
+  The Linux analyzer reported the same for the new invalid-IPC warning in
+  `src/webkitgtk/mod.rs`, which gets the same block.
 
 ROOT must run formatting, Rust/Android builds, Clippy, Analyzer and lifecycle
 checks. This port has only been reviewed as source; no device result is claimed.
