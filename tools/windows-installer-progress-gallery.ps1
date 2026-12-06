@@ -7,12 +7,18 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 Add-Type -LiteralPath (Join-Path $PSScriptRoot 'InstallerProgressNative.cs')
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $outputRoot = (Resolve-Path -LiteralPath $OutputDirectory).Path
-# The tauri CLI's NSIS download: 3.13 (tauri 2.13) ships only Bin/makensis.exe, 3.11 also had a root launcher.
-$compiler = @('tauri/NSIS/Bin/makensis.exe', 'tauri/NSIS/makensis.exe') |
-    ForEach-Object { Join-Path $env:LOCALAPPDATA $_ } |
-    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
-    Select-Object -First 1
-if (-not $compiler) { throw 'The tauri CLI NSIS compiler was not found' }
+# The NSIS toolset the tauri CLI downloaded for the bundle step. Its folder changed with the CLI version
+# (tauri/NSIS/makensis.exe with NSIS 3.11; tauri 2.13's NSIS 3.13 has neither that file nor Bin/makensis.exe
+# there), so look under the CLI's tool folder and prefer the shortest path.
+$toolRoot = Join-Path $env:LOCALAPPDATA 'tauri'
+$compiler = Get-ChildItem -LiteralPath $toolRoot -Recurse -File -Filter 'makensis.exe' -ErrorAction SilentlyContinue |
+    Sort-Object { $_.FullName.Length } |
+    Select-Object -First 1 -ExpandProperty FullName
+if (-not $compiler) {
+    Get-ChildItem -LiteralPath $toolRoot -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 60 -ExpandProperty FullName | Write-Output
+    throw 'The tauri CLI NSIS compiler was not found'
+}
+Write-Output "NSIS compiler: $compiler"
 $results = @()
 foreach ($language in @('English','Korean')) {
     foreach ($fontSize in @(9,18)) {
