@@ -87,12 +87,13 @@ trap {
     "script failed: {0}" -f $_.Exception.Message | Out-File -FilePath $log -Append -Encoding utf8
     exit 4
 }
-# Add-Type compiles into the temporary folder; a first logon may not have created the profile's one yet.
-if (-not $env:TEMP -or -not (Test-Path -LiteralPath $env:TEMP)) {
-    $env:TEMP = Join-Path (Split-Path -Parent $log) ('uac-lab-temp-' + $env:USERNAME)
-    $env:TMP = $env:TEMP
-    New-Item -ItemType Directory -Force $env:TEMP | Out-Null
-}
+# Add-Type compiles into the temporary folder. Secondary Logon hands this process the runner account's
+# environment, so TEMP names that account's folder, which this account cannot write (lab run on 76c95e2:
+# "Access is denied"). Use a folder of this account's own beside the log instead.
+$env:TEMP = Join-Path (Split-Path -Parent $log) ('uac-lab-temp-' + [Environment]::UserName)
+$env:TMP = $env:TEMP
+New-Item -ItemType Directory -Force $env:TEMP | Out-Null
+"temp now: {0}" -f $env:TEMP | Out-File -FilePath $log -Append -Encoding utf8
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;

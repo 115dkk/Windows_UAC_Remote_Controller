@@ -7,7 +7,12 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 Add-Type -LiteralPath (Join-Path $PSScriptRoot 'InstallerProgressNative.cs')
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $outputRoot = (Resolve-Path -LiteralPath $OutputDirectory).Path
-$compiler = Join-Path $env:LOCALAPPDATA 'tauri/NSIS/makensis.exe'
+# The tauri CLI's NSIS download: 3.13 (tauri 2.13) ships only Bin/makensis.exe, 3.11 also had a root launcher.
+$compiler = @('tauri/NSIS/Bin/makensis.exe', 'tauri/NSIS/makensis.exe') |
+    ForEach-Object { Join-Path $env:LOCALAPPDATA $_ } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+    Select-Object -First 1
+if (-not $compiler) { throw 'The tauri CLI NSIS compiler was not found' }
 $results = @()
 foreach ($language in @('English','Korean')) {
     foreach ($fontSize in @(9,18)) {
