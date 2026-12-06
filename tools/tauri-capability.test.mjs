@@ -97,3 +97,24 @@ test('no capability grants a plugin permission beyond the request wake', () => {
     }
   }
 });
+
+// ADR 0057. The phone app holds CAMERA for its native QR scanner, and Wry's
+// Android client grants a page any media resource left at Default once that
+// permission exists. No page needs a browser permission, so the app-wide
+// handler refuses every kind; the Windows window also drops WebView2's
+// browser shortcuts (reload, print, find, history back).
+test('every web view permission request is refused by the app-wide handler', () => {
+  const source = readFileSync(join(root, 'src-tauri/src/lib.rs'), 'utf8');
+  assert.match(source, /tauri::Builder::default\(\)[\s\S]*?\.on_permission_request\(\|_, kind\| refuse_web_permission\(kind\)\)/u);
+  const handler = /fn refuse_web_permission\([^)]*\)\s*->\s*PermissionResponse\s*\{([^}]*)\}/u.exec(source);
+  assert.ok(handler, 'refuse_web_permission must exist');
+  assert.equal(handler[1].trim(), 'PermissionResponse::Deny');
+});
+
+test('the main window turns WebView2 browser shortcuts off', () => {
+  const config = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+  const main = config.app.windows.find((window) => window.label === 'main');
+  assert.ok(main, 'main window configuration missing');
+  assert.equal(main.browserAcceleratorKeys, false);
+  assert.notEqual(main.zoomHotkeysEnabled, true, 'zoom keys stay off as Tauri leaves them');
+});
