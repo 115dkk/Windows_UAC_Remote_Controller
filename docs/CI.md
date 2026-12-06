@@ -78,14 +78,14 @@ parent environment is not modified. This supplies the actual configuration,
 not a diagnostic exclusion. The Tauri ACL debug fields otherwise disagreed with
 the dev-compiled code generator. See the [pinned cfg query](https://github.com/rust-lang/rust/blob/1.97.0/src/tools/rust-analyzer/crates/project-model/src/toolchain_info/rustc_cfg.rs).
 
-The local MIT-option `tauri-codegen` patch supplies the actual icon byte-array
-length to its generated `include_bytes!` expression. The analyzer otherwise
-leaves that array's length unknown when the expected type is a slice. Real
-cached bytes, dimensions, CSP, capabilities and runtime code are unchanged;
-rustc checks the exact length. See `vendor/tauri-codegen/LOCAL_PATCH.md` for
-provenance and removal criteria. Generated context is still analyzed.
+Official `tauri-codegen` is used again. The 1.97 analyzer left the array length
+of its generated `include_bytes!` unknown where a slice was expected, so a
+local patch wrote the length out. The 1.100 analyzer expands `include_bytes!`
+to its own builtin, and the gate passed on Windows with the official 2.8.0
+(2026-12-06), so the patch and its vendor directory were removed. Generated
+context is still analyzed.
 
-The local Wry 0.55.1 override updates two Android Kotlin templates without ignoring
+The local Wry override updates two Android Kotlin templates without ignoring
 app warnings: unused deprecated WebSQL enablement is removed and the disabled
 Back callback uses the dispatcher. Three Rust typing/cfg expressions are made
 explicit for the pinned analyzer after CI exposed dependency-source diagnostics.

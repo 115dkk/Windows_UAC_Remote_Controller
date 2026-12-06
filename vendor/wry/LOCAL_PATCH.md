@@ -104,3 +104,9 @@ fixes are retained once, with the stronger original-generation checks.
 
 ROOT must run formatting, Rust/Android builds, Clippy, Analyzer and lifecycle
 checks. This port has only been reviewed as source; no device result is claimed.
+
+Official 0.58.2 still sets `settings.databaseEnabled = true`
+(`RustWebView.kt`) and still calls the deprecated `this@WryActivity.onBackPressed()`
+(`WryActivity.kt`), and the Kotlin build treats both warnings as errors. Wry
+also carries part of the Android lifecycle patch, so the override cannot be
+dropped while that patch stays (`../ANDROID_LIFECYCLE_PATCHES.md`).

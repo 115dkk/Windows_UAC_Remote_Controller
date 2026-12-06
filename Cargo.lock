@@ -4071,6 +4071,8 @@ dependencies = [
 [[package]]
 name = "tauri-codegen"
 version = "2.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96c0e6d4ad77790f6da7ac445f1a8908211785e5324bb6a9662582f3ac127231"
 dependencies = [
  "base64 0.23.1",
  "brotli",
