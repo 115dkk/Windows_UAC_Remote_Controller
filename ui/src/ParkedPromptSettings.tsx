@@ -2,9 +2,9 @@
 // PC status tab. What the service does with a UAC prompt Windows parked on the
 // taskbar (ADR 0055). Saving runs the elevated service CLI; the shown value is
 // always the one the service last reported, never the draft.
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { AppSnapshot, ControllerBridge, ParkedPromptHandling } from './contracts';
+import type { AppSnapshot, ParkedPromptHandling } from './contracts';
 import { ko } from './messages';
 import { networkOwnerAvailable } from './useController';
 import { tr } from './i18n';
@@ -76,21 +76,14 @@ export function ParkedPromptSettings({ handling, available, unavailableHint, dis
   </section>;
 }
 
-/** Reads the service's value when the PC status tab shows and after each save. */
-export function ParkedPromptSection({ bridge, snapshot, disabled, onSave }: {
-  bridge: ControllerBridge; snapshot: AppSnapshot; disabled: boolean;
+/** Reads the service's value when the PC status tab shows and after each save.
+ * `read` waits for the controller's other native calls (useController). */
+export function ParkedPromptSection({ read, snapshot, disabled, onSave }: {
+  read: () => Promise<ParkedPromptHandling | null>; snapshot: AppSnapshot; disabled: boolean;
   onSave: (handling: ParkedPromptHandling) => Promise<AppSnapshot | null>;
 }) {
   const [handling, setHandling] = useState<ParkedPromptHandling | null>(null);
   const serviceState = snapshot.service?.state ?? null;
-  const read = useCallback(async (): Promise<ParkedPromptHandling | null> => {
-    if (!bridge.queryParkedPromptHandling) return null;
-    try {
-      return await bridge.queryParkedPromptHandling();
-    } catch {
-      return null;
-    }
-  }, [bridge]);
   useEffect(() => {
     let live = true;
     void read().then((value) => { if (live) setHandling(value); });
