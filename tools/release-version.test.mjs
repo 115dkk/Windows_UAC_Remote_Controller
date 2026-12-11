@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { nextVersion, stableVersion, stampMetadata, verifyTaggedMetadata, VERSION_FILES } from './release-version.mjs';
+import { documentationOnly, nextVersion, stableVersion, stampMetadata, verifyTaggedMetadata, VERSION_FILES } from './release-version.mjs';
 import { mergeRunTestsExactTree, RELEASE_GATES, selectRun } from './release-gates.mjs';
 import { shouldBeLatest, releaseTagsArguments } from './release-latest.mjs';
 
@@ -160,6 +160,67 @@ test('a fix after failed pre-tag CI reuses correct metadata and gates its new HE
   assert.equal(git('rev-parse', 'HEAD'), fixed);
   assert.match(readFileSync(evidence, 'utf8'), new RegExp(`sha=${fixed}`, 'u'));
   assert.equal(git('status', '--porcelain', '--untracked-files=no'), '');
+});
+test('documentation-only paths are the ones no build reads', () => {
+  for (const paths of [['AGENTS.md'], ['README.md', 'docs/adr/0001-x.md'], ['.superloopy/evidence/run/plan.md'], ['docs/gallery/shot.png']]) {
+    assert.equal(documentationOnly(paths), true, paths.join(' '));
+  }
+  for (const paths of [[], ['LICENSE-NOTICE.md'], ['ui/public/fonts/noto/README.md'], ['crates/sample/README.md'],
+    ['AGENTS.md', 'crates/sample/src/lib.rs'], ['docs.md/x.rs'], ['LICENSE']]) {
+    assert.equal(documentationOnly(paths), false, paths.join(' '));
+  }
+});
+test('a documentation-only merge publishes nothing until a product change or a manual run', () => {
+  const root = fixture();
+  const remote = mkdtempSync(join(tmpdir(), 'uac-semver-origin-'));
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '--initial-branch=main');
+  git('config', 'user.name', 'Release test');
+  git('config', 'user.email', 'release-test@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  writeFileSync(join(root, 'product.txt'), 'shipped');
+  git('add', '.'); git('commit', '-m', 'feat: initial product');
+  execFileSync('git', ['init', '--bare', remote], { stdio: 'ignore' });
+  git('remote', 'add', 'origin', remote);
+  git('push', 'origin', 'main');
+  const prepare = event => {
+    const output = join(mkdtempSync(join(tmpdir(), 'uac-semver-output-')), 'output');
+    execFileSync(process.execPath, [fileURLToPath(new URL('./release-version.mjs', import.meta.url))], {
+      cwd: root, env: { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: output },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=')));
+  };
+  const commit = (path, text, message) => {
+    mkdirSync(join(root, path, '..'), { recursive: true });
+    writeFileSync(join(root, path), text);
+    git('add', '-A'); git('commit', '-m', message); git('push', 'origin', 'main');
+  };
+  assert.equal(prepare('push').version, '1.0.0');
+  git('tag', 'v1.0.0');
+
+  commit('AGENTS.md', 'agent rules', 'docs: agent rules');
+  commit('docs/adr/0001-x.md', 'decision', 'docs: record a decision');
+  const docsHead = git('rev-parse', 'HEAD');
+  assert.deepEqual(prepare('push'), { skip: 'true', sha: docsHead, version: '1.0.0' });
+  assert.equal(git('rev-parse', 'HEAD'), docsHead, 'A skipped release commits no metadata');
+
+  git('mv', 'product.txt', 'docs/product.txt'); git('commit', '-m', 'docs: move a shipped file'); git('push', 'origin', 'main');
+  const moved = prepare('push');
+  assert.equal(moved.skip, 'false', 'Moving a file out of shipped code is a product change');
+  assert.equal(moved.version, '1.0.1');
+  git('tag', 'v1.0.1');
+
+  commit('README.md', 'readme', 'docs: readme');
+  assert.equal(prepare('push').skip, 'true');
+  const manual = prepare('workflow_dispatch');
+  assert.equal(manual.skip, 'false', 'A manual run releases documentation on purpose');
+  assert.equal(manual.version, '1.0.2');
+  git('tag', 'v1.0.2');
+
+  commit('docs/notes.md', 'notes', 'docs: notes');
+  commit('LICENSE-NOTICE.md', 'notice', 'docs: licence notice');
+  assert.equal(prepare('push').version, '1.0.3', 'The packaged notice is not documentation');
 });
 test('gates require exact SHA and never select an older success instead of a newer failure', () => {
   const rows = [{ headSha: 'new', event: 'workflow_dispatch', conclusion: 'failure', databaseId: 2 },
