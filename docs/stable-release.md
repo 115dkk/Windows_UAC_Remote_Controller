@@ -16,6 +16,16 @@ Use a matching PR title/commit message so the automation can classify intent.
 The algorithm is deterministic; it does not infer compatibility from a source
 diff or an AI opinion. It never increments once per job or per retry.
 
+A merge that changes only documentation since the most recent reachable stable
+tag publishes nothing: no version commit, no tag, no release. Documentation is
+`docs/`, `.superloopy/` and the Markdown files at the repository root except
+`LICENSE-NOTICE.md`, which is packaged as licence material
+(`documentationOnly` in `tools/release-version.mjs`). Such a change ships with
+the next release. The comparison is with the stable tag, not with the previous
+push, so a product change whose release failed is still released by a later
+documentation-only merge. To publish a documentation-only change on purpose,
+run **Main stable release** manually.
+
 The workflow commits only the five version metadata files, using ordinary
 fast-forward Git. It then explicitly dispatches ten existing checks for that
 exact commit, including Rust Analyzer/Clippy/licenses, Android startup/lifecycle,

@@ -29,6 +29,15 @@ export function nextVersion(latestTag, messages) {
   return next.join('.');
 }
 
+// Paths that no Windows or Android build reads: a merge that changes only these
+// publishes nothing, and the change ships with the next release. Root Markdown
+// counts except LICENSE-NOTICE.md, which tools/license-materials.mjs packages;
+// Markdown elsewhere (ui/public/fonts/*/README.md is bundled) does not count.
+export function documentationOnly(paths) {
+  return paths.length > 0 && paths.every(path => path.startsWith('docs/') || path.startsWith('.superloopy/')
+    || (/^[^/]+\.md$/u.test(path) && path !== 'LICENSE-NOTICE.md'));
+}
+
 // One read-only owner for both stamping and tagged-release consistency checks.
 // The returned representation stays private; callers never repeat file rules.
 function readMetadata(root) {
@@ -128,6 +137,15 @@ function prepareMain() {
   if (latest && git('rev-list', '-n', '1', latest) === head) {
     output({ skip: publishedRelease(latest), sha: head, version: latest.slice(1) });
     return; // Missing publication retries this exact tag, never another bump.
+  }
+  // Compared with the latest stable tag, not with the last push, so a product
+  // change whose release failed is still released by a later documentation-only
+  // merge. --no-renames lists both sides of a move out of shipped code.
+  if (latest && process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
+    && documentationOnly(git('diff', '--no-renames', '--name-only', `${latest}..HEAD`).split('\n').filter(Boolean))) {
+    process.stdout.write(`Only documentation changed since ${latest}; nothing to release. A manual run releases it.\n`);
+    output({ skip: true, sha: head, version: latest.slice(1) });
+    return;
   }
   const current = JSON.parse(readFileSync('package.json', 'utf8')).version;
   const prepared = stableVersion(current) && git('log', '-1', '--format=%s') === `chore(release): ${current}`;
